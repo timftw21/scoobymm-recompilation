@@ -7,6 +7,7 @@
 #include "platform_bindings.h"
 #include "logic_exports.h"
 #include "kernel_imports.h"
+#include "particle_timing.h"
 #include "play_diagnostics.h"
 #include "play_window.h"
 #include "recomp_options.h"
@@ -55,7 +56,8 @@ constexpr std::string_view cdrom = "\\DEVICE\\CDROM0", disk = "\\DEVICE\\HARDDIS
 constexpr std::string_view disk_prefix = "\\DEVICE\\HARDDISK0\\PARTITION";
 constexpr Word cache_partitions = 3, cache_capacity = 128 * 1024 * 1024;
 constexpr Word file_limit = 8 * 1024 * 1024;
-constexpr Word disk_cluster = 16384;
+constexpr Word disk_cluster = 16384, archive_entries = 4096, archive_path_limit = 1024;
+constexpr std::uint64_t data_partition_bytes = 0x131F00000ULL;
 constexpr std::string_view legacy_save_magic = "SMMSAVE1", save_magic = "SMMSAVE2";
 // The boot sequence's movies on the disc: MOVIES\{LEGAL,WBPH,THQPH,A2MPH,
 // OPENING}.xmv, with French and German OPENING in MOVIES\FR and MOVIES\DE.
@@ -135,11 +137,19 @@ struct OpenFile {
     std::uint64_t offset{};
     bool directory{};
     bool raw{};
+    bool synchronous{};
     bool modified{};
     std::vector<DirectoryItem> listing{};
     std::size_t listing_position{};
     bool listing_loaded{};
     std::shared_ptr<const std::vector<std::byte>> overlay{}; // Host contents for a disc file.
+    std::optional<std::uint64_t> position(std::uint64_t requested, bool writing, std::uint64_t eof) const {
+        if (writing && (!(access & write_data) || requested == UINT64_MAX)) return eof;
+        if (requested == current_position && synchronous) return offset;
+        if (requested > INT64_MAX) return {};
+        return requested;
+    }
+    static constexpr std::uint64_t current_position = UINT64_MAX - 1; // FILE_USE_FILE_POINTER_POSITION
 };
 struct IoTrace {
     Word site, ordinal, status, detail, information;
@@ -205,6 +215,9 @@ public:
                 [window] { window->settings_changed(); }, [window] { return window->renderer().max_samples(); }});
         }
         memory_.map(kernel_base, kernel_);
+        const auto end = align_up(image.image_end, page);
+        set_page_access(end, ram_end - end, Memory::inaccessible);
+        for (const auto& section : image.sections()) if (!(section.flags & 2)) set_section_access(section, false);
         memory_.guard_primary_pages(blocked_pages_);
         memory_.map(0x80020000, std::span(ram_).subspan(0x10000), 0x10000);
         // The SDK returns this write-combined alias when the movie decoder locks a surface.
@@ -219,6 +232,8 @@ public:
         services_.entries = dispatch_table(std::make_index_sequence<512>{});
         services_.platform = [](void* context, Cpu& cpu, Memory&, Word address) {
             auto& boot = *static_cast<OfflineBoot*>(context);
+            if (address == 0x0002BCF0 && boot.window_)
+                return boot.candle_timing_.update(cpu, boot.memory_, boot.window_->settings().refresh_rate == 30);
             const auto api = static_cast<PlatformApi>(address);
             boot.graphics_.advance_display(boot.interrupt_time());
             const auto handled = boot.input_api(api, cpu) || boot.graphics_.invoke(api, cpu);
@@ -351,7 +366,7 @@ public:
         // The SDK selects these three built-in transforms at 0x118771–0x11878F.
         for (const auto [address, slots] : {std::pair{0x00121A00U,12U}, {0x00121AC0U,11U}, {0x00121B70U,12U}}) {
             VertexProgram program;
-            std::memcpy(program.tokens.data(), memory_.access(address, slots * 16), slots * 16);
+            std::memcpy(program.tokens.data(), memory_.read_access(address, slots * 16), slots * 16);
             programs.push_back(normalize_vertex_program(program));
         }
         // 0xB8689 stores the skin weight count. The draw at 0xB912A supplies
@@ -368,7 +383,7 @@ public:
                         const auto count = memory_.load<std::uint16_t>(address + 2);
                         if (!count || count > program.tokens.size())
                             throw NativeBoundary(address, "Invalid assembled material " + hex32(key));
-                        std::memcpy(program.tokens.data(), memory_.access(address + 4, count * 16), count * 16);
+                        std::memcpy(program.tokens.data(), memory_.read_access(address + 4, count * 16), count * 16);
                         if (!(program.tokens[count-1][3] & 1))
                             throw NativeBoundary(address, "Unterminated material program " + hex32(key));
                         programs.push_back(normalize_vertex_program(program));
@@ -410,6 +425,7 @@ private:
     std::vector<ModuleInstance> modules_;
     std::vector<Word> shutdown_registrations_;
     KernelServices services_;
+    CandleTiming candle_timing_;
     GuestClock clock_{this, [](void* context) {
         auto& boot = *static_cast<OfflineBoot*>(context);
         const auto now = boot.interrupt_time();
@@ -459,7 +475,7 @@ private:
             auto& boot = *static_cast<OfflineBoot*>(context);
             return size && size <= ram_end ? boot.reserve(0, align_up(size, page)) : 0;
         }, [](void* context, Word address) {
-            static_cast<OfflineBoot*>(context)->allocations_.erase(address);
+            static_cast<OfflineBoot*>(context)->release_allocation(address);
         }};
     }
 
@@ -555,6 +571,7 @@ private:
                 throw std::runtime_error("Insufficient guest stack memory");
             base = stack_bottom_ -= needed;
         }
+        set_page_access(base, needed, 0);
         std::memset(memory_.access(base,needed),0,needed);
         const auto stack_top = base + needed;
         const auto object = base | 0x80000000U;
@@ -653,6 +670,7 @@ private:
         auto base = thread.object & 0x7FFFFFFFU;
         auto bytes = std::exchange(thread.stack_bytes,0U);
         if (!thread.cpu.diagnostic) completed_quanta_ += 1024 - thread.cpu.quantum_remaining;
+        set_page_access(base, bytes, Memory::inaccessible);
         auto after = free_stacks_.lower_bound(base);
         if (after != free_stacks_.end() && base + bytes == after->first) {
             bytes += after->second;
@@ -693,14 +711,35 @@ private:
         }
         if (base >= stack_bottom_ || size > stack_bottom_ - base || base > last || size - 1 > last - base) return 0;
         allocations_.emplace(base, size);
+        set_page_access(base, size, 0);
         std::memset(memory_.access(base, size), 0, size);
         return base;
     }
 
-    void set_page_access(Word base, Word size, bool blocked) {
+    bool release_allocation(Word base) {
+        const auto found = allocations_.find(base);
+        if (found == allocations_.end() || virtual_allocations_.contains(base)) return false;
+        set_page_access(base, found->second, Memory::inaccessible);
+        allocations_.erase(found);
+        return true;
+    }
+
+    void set_page_access(Word base, Word size, std::uint8_t restrictions) {
         const auto offset = base - guest_base;
-        if (blocked) std::memset(ram_.data() + offset, 0, size);
-        std::fill_n(blocked_pages_.begin() + offset / page, size / page, static_cast<std::uint8_t>(blocked));
+        std::fill_n(blocked_pages_.begin() + offset / page, size / page, restrictions);
+    }
+
+    void set_section_access(const Section& section, bool resident) {
+        const auto end = section.address + section.size;
+        auto first = section.address & ~(page - 1), last = align_up(end, page);
+        if (!resident) {
+            // A neighbor sharing the first or last page still owns its contents.
+            if (section.head_reference && memory_.load<std::uint16_t>(section.head_reference)) first = align_up(section.address, page);
+            if (section.tail_reference && memory_.load<std::uint16_t>(section.tail_reference)) last = end & ~(page - 1);
+            if (last <= first) return;
+            std::memset(ram_.data() + (first - guest_base), 0, last - first);
+        }
+        set_page_access(first, last - first, resident ? 0 : Memory::inaccessible);
     }
 
     std::string counted(Word address) const {
@@ -708,7 +747,7 @@ private:
         if (!size) return {};
         if (size > memory_.load<std::uint16_t>(address + 2)) throw std::runtime_error("Invalid counted string");
         const auto buffer = memory_.load<Word>(address + 4);
-        return {static_cast<const char*>(memory_.access(buffer, size)), size};
+        return {static_cast<const char*>(memory_.read_access(buffer, size)), size};
     }
 
     static std::string fold(std::string text) {
@@ -777,6 +816,37 @@ private:
         const auto found = file_reservations_.find(path);
         return std::max(align_up(size, disk_cluster), found == file_reservations_.end() ? 0U : found->second);
     }
+    std::uint64_t data_volume_used(std::string_view new_path = {}, bool new_directory = false) const {
+        std::uint64_t used = new_directory ? disk_cluster : 0, metadata = save_magic.size() + 4;
+        std::size_t entries = 0;
+        const auto account_header = [&](std::string_view path) {
+            if (persistent_path(path)) {
+                ++entries;
+                metadata += 8 + sizeof(FileTimes) + path.size();
+            }
+        };
+        account_header(new_path);
+        for (const auto& path : directories_) {
+            used += disk_cluster;
+            account_header(path);
+        }
+        for (const auto& [path, bytes] : scratch_files_) {
+            if (!path.starts_with(disk) || path.size() <= disk.size() || path[disk.size()] != '\\') continue;
+            used += allocated_size(path, static_cast<Word>(bytes.size()));
+            account_header(path);
+        }
+        if (!new_path.empty() && persistent_path(new_path) &&
+            (entries > archive_entries || new_path.size() > archive_path_limit)) return cache_capacity + 1ULL;
+        return used + ((metadata + disk_cluster - 1) / disk_cluster) * disk_cluster;
+    }
+    std::uint64_t data_volume_free() const {
+        return cache_capacity - std::min<std::uint64_t>(data_volume_used(), cache_capacity);
+    }
+    bool can_allocate(const std::string& path, Word bytes) const {
+        const auto previous = allocated_size(path, static_cast<Word>(scratch_files_.at(path).size()));
+        const auto next = align_up(bytes, disk_cluster);
+        return next <= previous || next - previous <= data_volume_free();
+    }
     FileTimes file_times(const std::string& path) const {
         const auto found = file_times_.find(path);
         return found == file_times_.end() ? FileTimes{} : found->second;
@@ -835,14 +905,14 @@ void OfflineBoot::open_storage() {
         legacy_times = {timestamp, timestamp, timestamp, timestamp};
     }
     const auto count = u32(header, save_magic.size());
-    if (count > 4096) throw std::runtime_error("Playtest save archive contains too many entries");
+    if (count > archive_entries) throw std::runtime_error("Playtest save archive contains too many entries");
     std::set<std::string> seen;
     std::uint64_t offset = header.size();
     for (Word i=0;i<count;++i) {
         const auto entry = file.read(offset,8);
         const auto length = u32(entry,0), size = u32(entry,4);
         offset += entry.size();
-        if (!length || length > 1024 || (size != UINT32_MAX && size > file_limit)) throw std::runtime_error("Invalid playtest save entry");
+        if (!length || length > archive_path_limit || (size != UINT32_MAX && size > file_limit)) throw std::runtime_error("Invalid playtest save entry");
         auto times = legacy_times;
         if (!legacy) {
             file.read(offset, std::as_writable_bytes(std::span(&times, 1)));
@@ -867,13 +937,13 @@ void OfflineBoot::flush_storage() {
     if (!storage_dirty_) return;
     const auto count = std::ranges::count_if(directories_,persistent_path) +
         std::ranges::count_if(scratch_files_,[](const auto& entry) { return persistent_path(entry.first); });
-    if (count > 4096) throw std::runtime_error("Playtest saves exceed the entry limit");
+    if (count > archive_entries) throw std::runtime_error("Playtest saves exceed the entry limit");
     const auto pending = storage_ / std::format("saves-{}.tmp", GetCurrentProcessId());
     std::ofstream out(pending,std::ios::binary | std::ios::noreplace);
     if (!out) throw std::runtime_error("Cannot create a playtest save archive");
     const auto word = [&](Word value) { out.write(reinterpret_cast<const char*>(&value),sizeof(value)); };
     const auto entry = [&](const std::string& path, Word size) {
-        if (path.size() > 1024) throw std::runtime_error("Playtest save path exceeds its limit");
+        if (path.size() > archive_path_limit) throw std::runtime_error("Playtest save path exceeds its limit");
         word(static_cast<Word>(path.size()));
         word(size);
         const auto times = file_times(path);
@@ -1220,7 +1290,7 @@ NativeFunction OfflineBoot::resolve_module(Cpu& cpu, Word caller) {
         const auto size = module.code_hex.size() / 2;
         if (base < guest_base || base > ram_end || size > ram_end - base ||
             memory_.load<Word>(owner + text_field) != base) continue;
-        const auto* loaded = static_cast<const std::byte*>(memory_.access(base, size));
+        const auto* loaded = static_cast<const std::byte*>(memory_.read_access(base, size));
         const auto nibble = [](char digit) { return digit <= '9' ? digit - '0' : digit - 'A' + 10; };
         auto relocation = module.relocations.begin();
         bool identical = true;
@@ -1305,6 +1375,7 @@ Word OfflineBoot::open_file(Cpu& cpu, bool create) {
             return 0xC0000043; // STATUS_SHARING_VIOLATION
     }
     OpenFile file{path, {}, access, share};
+    file.synchronous = (options & 0x30) != 0;
     Word information = 1;
     if (path == cdrom || (path.starts_with(cdrom) && path[cdrom.size()] == '\\')) {
         if (!disc_) return no_disc;
@@ -1346,6 +1417,7 @@ Word OfflineBoot::open_file(Cpu& cpu, bool create) {
                 if (options & 1) return 0xC0000103;
                 if (!(access & (disposition == 0 ? delete_access : write_data))) return access_denied;
                 scratch_files_.at(path).clear();
+                file_reservations_.erase(path);
                 file_written(file);
                 information = disposition == 0 ? 0 : 3;
             }
@@ -1354,6 +1426,7 @@ Word OfflineBoot::open_file(Cpu& cpu, bool create) {
             const auto parent = path.substr(0, path.rfind('\\'));
             if (pending_deletions_.contains(parent)) return delete_pending;
             if (!directories_.contains(parent)) return 0xC000003A;
+            if (data_volume_used(path, (options & 1) != 0) > cache_capacity) return 0xC000007F;
             if (options & 1) directories_.insert(path);
             else scratch_files_.try_emplace(path);
             const auto now = system_time();
@@ -1442,27 +1515,17 @@ void OfflineBoot::service(unsigned ordinal, Cpu& cpu) {
         return finish(cpu, ordinal == 166 ? 5 : ordinal == 15 ? 2 : 1, base ? base | 0x80000000U : 0);
     }
     case 171: case 17:
-        if (!allocations_.erase(arg(0) & 0x7FFFFFFFU)) break;
+        if (!release_allocation(arg(0) & 0x7FFFFFFFU)) break;
         return finish(cpu, 1);
     case 327: case 328: {
         const auto pointer = arg(0);
         const auto sections = image_.sections();
         const auto section = std::ranges::find(sections, pointer, &Section::header);
         if (section == sections.end()) return finish(cpu, 1, bad_parameter);
-        const auto count = memory_.load<Word>(pointer + 24);
-        const bool load = ordinal == 327;
-        if (load ? count == UINT32_MAX : count == 0) return finish(cpu, 1, bad_parameter);
-        if (load ? count == 0 : count == 1) {
-            auto exposed = std::span(static_cast<std::byte*>(memory_.access(section->address, section->size)), section->size);
-            if (load) image_.load_section(*section, exposed);
-            else std::ranges::fill(exposed, std::byte{});
-            for (const auto reference : {section->head_reference, section->tail_reference}) if (reference) {
-                const auto old = memory_.load<std::uint16_t>(reference);
-                memory_.store<std::uint16_t>(reference, load ? old + 1 : old - 1);
-            }
-        }
-        memory_.store(pointer + 24, load ? count + 1 : count - 1);
-        return finish(cpu, 1, 0);
+        const bool acquire = ordinal == 327;
+        const bool changed = image_.change_section_reference(*section, guest_base, ram_, acquire);
+        if (changed && memory_.load<Word>(pointer + 24) == (acquire ? 1U : 0U)) set_section_access(*section, acquire);
+        return finish(cpu, 1, changed ? 0 : bad_parameter);
     }
     case 279: {
         auto a = counted(arg(0)), b = counted(arg(1));
@@ -1479,7 +1542,7 @@ void OfflineBoot::service(unsigned ordinal, Cpu& cpu) {
         const Word bytes = 2U * length;
         if (bytes + 2 > UINT16_MAX) return finish(cpu, 3, 0xC00000F0);
         const auto input = memory_.load<Word>(source + 4);
-        if (length) memory_.access(input, length);
+        if (length) memory_.read_access(input, length);
         auto buffer = memory_.load<Word>(destination + 4);
         memory_.store<std::uint16_t>(destination, static_cast<std::uint16_t>(bytes));
         if (arg(2)) {
@@ -1501,7 +1564,7 @@ void OfflineBoot::service(unsigned ordinal, Cpu& cpu) {
         if (ordinal == 335) sha.reset();
         else {
             std::memcpy(&sha,context,sizeof(sha));
-            if (ordinal == 336 && arg(2)) sha.update(Bytes(static_cast<const std::byte*>(memory_.access(arg(1),arg(2))),arg(2)));
+            if (ordinal == 336 && arg(2)) sha.update(Bytes(static_cast<const std::byte*>(memory_.read_access(arg(1),arg(2))),arg(2)));
             if (ordinal == 337) {
                 const auto digest = sha.finish();
                 std::memcpy(memory_.access(arg(1),digest.size()),digest.data(),digest.size());
@@ -1513,7 +1576,7 @@ void OfflineBoot::service(unsigned ordinal, Cpu& cpu) {
     case 340: {
         const auto input = [&](unsigned pointer, unsigned length, Word limit = UINT32_MAX) {
             const auto size = std::min(arg(length),limit);
-            return size ? Bytes(static_cast<const std::byte*>(memory_.access(arg(pointer),size)),size) : Bytes{};
+            return size ? Bytes(static_cast<const std::byte*>(memory_.read_access(arg(pointer),size)),size) : Bytes{};
         };
         const auto digest = xbox_hmac(input(0,1,64),input(2,3),input(4,5));
         std::memcpy(memory_.access(arg(6),digest.size()),digest.data(),digest.size());
@@ -1755,7 +1818,6 @@ void OfflineBoot::service(unsigned ordinal, Cpu& cpu) {
         if (!result) {
             const auto out = arg(2);
             const bool cd = file->second.disc_entry.has_value();
-            constexpr std::uint64_t offline_capacity = 0x131F00000ULL;
             const auto& opened = file->second;
             const auto& data = opened.raw ? scratch_files_.at(opened.path) : kernel_;
             const bool fatx = !opened.raw || (data.size() >= 16 && u32(data, 0) == 0x58544146U);
@@ -1773,10 +1835,27 @@ void OfflineBoot::service(unsigned ordinal, Cpu& cpu) {
                 trace_io(cpu, ordinal, 0, info, 24);
             } else {
                 const auto sectors = opened.raw ? u32(data, 8) : 32U;
-                if (!sectors) break;
-                const auto units = (opened.raw ? cache_capacity : offline_capacity) / (sectors * 512ULL);
-                memory_.store(out, cd ? disc_->size() / 2048 : units);
-                memory_.store(out + 8, cd ? std::uint64_t{0} : units);
+                if (!std::has_single_bit(sectors) || sectors > 128) {
+                    io_status(arg(1), 0xC000014F);
+                    return finish(cpu, 5, 0xC000014F);
+                }
+                const std::uint64_t cluster_bytes = sectors * 512ULL;
+                std::uint64_t units = cd ? disc_->size() / 2048 :
+                    (opened.raw ? cache_capacity : data_partition_bytes) / cluster_bytes;
+                std::uint64_t free = 0;
+                if (opened.raw) {
+                    // FATX entry zero is reserved. Unwritten parts of the sparse table are zero.
+                    const auto width = units + 1 < 0xFFF0 ? 2U : 4U;
+                    const auto data_start = 4096 + align_up(static_cast<Word>((units + 1) * width), 4096);
+                    units = (cache_capacity - data_start) / cluster_bytes;
+                    free = units;
+                    for (std::uint64_t i = 1; i <= units && 4096 + (i + 1) * width <= data.size(); ++i) {
+                        const auto at = static_cast<std::size_t>(4096 + i * width);
+                        if (width == 2 ? u16(data, at) : u32(data, at)) --free;
+                    }
+                } else if (!cd) free = data_volume_free() / cluster_bytes;
+                memory_.store(out, units);
+                memory_.store(out + 8, free);
                 memory_.store<Word>(out + 16, cd ? 1 : sectors);
                 memory_.store<Word>(out + 20, cd ? 2048 : 512);
                 trace_io(cpu, ordinal, 0, info, (cd ? 1 : sectors) * (cd ? 2048 : 512));
@@ -1879,7 +1958,8 @@ void OfflineBoot::service(unsigned ordinal, Cpu& cpu) {
                 else if (opened.directory) result = bad_parameter;
                 else if (opened.disc_entry) result = write_protected;
                 else if (!(opened.access & 0x50000002U)) result = access_denied;
-                else if (size > file_limit) result = 0xC000007F; // STATUS_DISK_FULL
+                else if (size > (opened.raw ? cache_capacity : file_limit) ||
+                         (!opened.raw && !can_allocate(opened.path, static_cast<Word>(size)))) result = 0xC000007F; // STATUS_DISK_FULL
                 else {
                     const auto requested = static_cast<Word>(size);
                     auto& data = scratch_files_.at(opened.path);
@@ -1930,18 +2010,19 @@ void OfflineBoot::service(unsigned ordinal, Cpu& cpu) {
         if (valid && !(file->second.access & read_data)) result = access_denied;
         else if (valid) {
             auto& opened = file->second;
-            const auto offset = arg(7) ? memory_.load<std::uint64_t>(arg(7)) : opened.offset;
-            file_offset = offset;
+            file_offset = opened.position(arg(7) ? memory_.load<std::uint64_t>(arg(7)) : OpenFile::current_position, false, 0);
             const auto size = opened.overlay ? opened.overlay->size() : opened.disc_entry ? opened.disc_entry->size : scratch_files_.at(opened.path).size();
             last_io_path_ = opened.path;
-            if (offset >= size && arg(6)) result = end_of_file;
+            if (!file_offset) result = bad_parameter;
+            else if (*file_offset >= size && arg(6)) result = end_of_file;
             else if (arg(6)) {
+                const auto offset = *file_offset;
                 bytes = static_cast<Word>(std::min<std::uint64_t>(arg(6), size - offset));
                 auto output = std::span(static_cast<std::byte*>(memory_.access(arg(5), bytes)), bytes);
                 if (opened.overlay) std::memcpy(output.data(), opened.overlay->data() + offset, bytes);
                 else if (opened.disc_entry) disc_->read(*opened.disc_entry, offset, output);
                 else std::memcpy(output.data(), scratch_files_.at(opened.path).data() + offset, bytes);
-                opened.offset = offset + bytes;
+                if (opened.synchronous) opened.offset = offset + bytes;
             }
         }
         io_status(arg(4), result, bytes);
@@ -1962,18 +2043,22 @@ void OfflineBoot::service(unsigned ordinal, Cpu& cpu) {
             if (!opened.disc_entry && !(opened.access & (write_data | append_data))) result = access_denied;
             else if (!opened.disc_entry) {
                 auto& data = scratch_files_.at(opened.path);
-                const auto requested = arg(7) ? memory_.load<std::uint64_t>(arg(7)) : opened.offset;
-                const auto offset = !(opened.access & write_data) || requested == UINT64_MAX ? data.size() : requested;
-                if (offset > file_limit || arg(6) > file_limit - offset) break;
-                bytes = arg(6);
-                if (bytes) {
-                    const auto input = memory_.access(arg(5), bytes);
-                    if (offset + bytes > data.size()) data.resize(static_cast<std::size_t>(offset + bytes));
-                    std::memcpy(data.data() + offset, input, bytes);
-                    opened.offset = offset + bytes;
+                const auto requested = arg(7) ? memory_.load<std::uint64_t>(arg(7)) : OpenFile::current_position;
+                const auto offset = opened.position(requested, true, data.size());
+                const auto limit = opened.raw ? cache_capacity : file_limit;
+                result = 0;
+                if (!offset) result = bad_parameter;
+                else if (*offset > limit || arg(6) > limit - *offset ||
+                         (arg(6) && !opened.raw && !can_allocate(opened.path, static_cast<Word>(*offset + arg(6)))))
+                    result = 0xC000007F; // STATUS_DISK_FULL
+                if (!result && arg(6)) {
+                    bytes = arg(6);
+                    const auto input = memory_.read_access(arg(5), bytes);
+                    if (*offset + bytes > data.size()) data.resize(static_cast<std::size_t>(*offset + bytes));
+                    std::memcpy(data.data() + *offset, input, bytes);
+                    if (opened.synchronous) opened.offset = *offset + bytes;
                     file_written(opened);
                 }
-                result = 0;
             }
         }
         io_status(arg(4), result, bytes);
@@ -2097,6 +2182,13 @@ void OfflineBoot::service(unsigned ordinal, Cpu& cpu) {
         const auto base_pointer = arg(0), size_pointer = arg(2), flags = arg(3);
         const auto requested = memory_.load<Word>(base_pointer), size = memory_.load<Word>(size_pointer);
         if (arg(1) || !size || size > ram_end || (flags & ~0x3000U) || !(flags & 0x3000U)) break;
+        const auto protect = arg(4);
+        const auto mode = protect & 0xFF;
+        if (!std::has_single_bit(mode) || (protect & ~0x6FFU) || (protect & 0x600) == 0x600 ||
+            mode == PAGE_WRITECOPY || mode == PAGE_EXECUTE_WRITECOPY)
+            return finish(cpu, 5, 0xC0000045); // STATUS_INVALID_PAGE_PROTECTION
+        const auto access = mode == PAGE_NOACCESS ? Memory::inaccessible :
+            mode == PAGE_READONLY || mode == PAGE_EXECUTE || mode == PAGE_EXECUTE_READ ? Memory::read_only : 0;
         const auto rounded = align_up(size + (requested & (page - 1)), page);
         const auto aligned = requested & ~(page - 1);
         auto base = aligned;
@@ -2106,12 +2198,12 @@ void OfflineBoot::service(unsigned ordinal, Cpu& cpu) {
             const auto [start, bytes] = *std::prev(limit);
             if (!virtual_allocations_.contains(start) || aligned - start >= bytes || rounded > bytes - (aligned - start))
                 return finish(cpu, 5, address_conflict);
-            set_page_access(aligned, rounded, false);
+            set_page_access(aligned, rounded, access);
         } else {
             base = reserve(aligned, rounded, flags & 0x2000 ? 0x10000 : page);
             if (!base) return finish(cpu, 5, aligned ? address_conflict : no_memory);
             virtual_allocations_.insert(base);
-            if (!(flags & 0x1000)) set_page_access(base, rounded, true);
+            set_page_access(base, rounded, flags & 0x1000 ? access : Memory::inaccessible);
         }
         memory_.store(base_pointer, base);
         memory_.store(size_pointer, rounded);
@@ -2127,7 +2219,7 @@ void OfflineBoot::service(unsigned ordinal, Cpu& cpu) {
         if (!virtual_allocations_.contains(start) || base - start >= length || size > length - (base - start))
             return finish(cpu, 3, bad_parameter);
         if (flags == 0x8000 && base == start && !size) {
-            set_page_access(start, length, false);
+            set_page_access(start, length, Memory::inaccessible);
             virtual_allocations_.erase(start);
             allocations_.erase(allocation);
             memory_.store<Word>(base_pointer, 0);
@@ -2137,7 +2229,8 @@ void OfflineBoot::service(unsigned ordinal, Cpu& cpu) {
             const auto end = size ? align_up(base + size, page) : start + length;
             memory_.store(base_pointer, first);
             memory_.store(size_pointer, end - first);
-            set_page_access(first, end - first, true);
+            std::memset(ram_.data() + (first - guest_base), 0, end - first);
+            set_page_access(first, end - first, Memory::inaccessible);
         } else return finish(cpu, 3, bad_parameter);
         return finish(cpu, 3, 0);
     }
@@ -2209,10 +2302,15 @@ void OfflineBoot::report(std::ostream& output, std::string_view status, std::str
         out << ",\"device_access\":{\"address\":" << json(hex32(device_stop_->address))
             << ",\"width_bytes\":" << device_stop_->width << ",\"write\":" << (device_stop_->write ? "true" : "false") << '}';
     }
+    // A stopped guest can leave the instruction or stack pointer on an inaccessible page.
+    const auto inspect = [&](Word address, std::size_t size) -> Bytes {
+        try { return {static_cast<const std::byte*>(memory_.read_access(address, size)), size}; }
+        catch (const std::runtime_error&) { return {}; }
+    };
     const auto stop = stop_address_.value_or(cpu.eip);
     if (status == "native_boundary" && stop >= guest_base && stop <= ram_end - 16) {
-        const auto* bytes = static_cast<const std::byte*>(memory_.access(stop, 16));
-        out << ",\"target_bytes\":" << json(hex_bytes(Bytes(bytes, 16)));
+        const auto bytes = inspect(stop, 16);
+        out << ",\"target_bytes\":" << (bytes.empty() ? "null" : json(hex_bytes(bytes)));
     }
     out << ",\"disc_mounted\":" << (disc_ ? "true" : "false")
         << ",\"start_presses\":" << start_presses_
@@ -2256,8 +2354,10 @@ void OfflineBoot::report(std::ostream& output, std::string_view status, std::str
     if (status != "returned" && stack >= guest_base && stack < ram_end) {
         const auto words = std::min<Word>(16, (ram_end - stack) / sizeof(Word));
         for (Word i = 0; i < words; ++i) {
+            const auto bytes = inspect(stack + i * sizeof(Word), sizeof(Word));
+            if (bytes.empty()) break;
             if (i) out << ',';
-            out << json(hex32(memory_.load<Word>(stack + i * sizeof(Word))));
+            out << json(hex32(u32(bytes, 0)));
         }
     }
     out << "],\"logic_modules\":[";

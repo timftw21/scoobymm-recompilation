@@ -776,6 +776,7 @@ std::string RecompOptions::font_path(std::string_view text_path) {
 std::optional<std::vector<std::byte>> RecompOptions::text_table(std::span<const std::byte> file, std::span<const std::byte> font,
                                                                 std::string_view path) {
     auto& s = *impl_;
+    s.text_ready = false;
     const auto glyphs = font_map(font);
     // A single-page table: four header words, the entry count, the offset
     // array with its byte length, then the text bytes with their size, an
@@ -787,6 +788,12 @@ std::optional<std::vector<std::byte>> RecompOptions::text_table(std::span<const 
     const std::size_t sizes = 24 + offset_bytes, data = sizes + 9;
     const Word size = u32(sizes), length = u32(sizes + 5);
     if (size != length || length % 4 || data + length != file.size()) return {};
+    Word previous = 0;
+    for (Word id=0; id<count; ++id) {
+        const auto offset = u32(24 + 4 * id);
+        if (offset < previous || offset > length) return {};
+        previous = offset;
+    }
     const auto record = [&](Word id) {
         const Word start = u32(24 + 4 * id), end = id + 1 < count ? u32(28 + 4 * id) : length;
         return file.subspan(data + start, end - start);
@@ -844,17 +851,18 @@ std::optional<std::vector<std::byte>> RecompOptions::text_table(std::span<const 
     // Every table carries the strings at the same ids, so the panel's text
     // follows whichever table the HUD reads. A table that cannot carry them
     // keeps the original menus.
-    s.text_ready = cloned;
     if (!cloned) return {};
-    s.menu_text = menu_text;
-    s.title_text = title_text;
-    s.texts = std::move(texts);
-    s.value_text = std::move(value_text);
 
-    // The ids between the table's own and the new strings repeat its first record.
+    // Gap IDs share a copy of the first record after the original data. This
+    // preserves their fallback text and keeps the offset table in order.
+    auto fallback = file.first(0);
+    if (count < first_text) {
+        for (Word id=0; id<count && fallback.empty(); ++id) fallback = record(id);
+    }
     const Word total = first_text + Word(added.size());
-    std::size_t extra = 0;
+    std::size_t extra = fallback.size();
     for (const auto& a : added) extra += a.size();
+    if (extra > UINT32_MAX - length) return {};
     std::vector<std::byte> out;
     out.reserve(file.size() + 4 * (total - count) + extra);
     const auto put = [&](Word v) { const auto at = out.size(); out.resize(at + 4); std::memcpy(out.data() + at, &v, 4); };
@@ -862,14 +870,20 @@ std::optional<std::vector<std::byte>> RecompOptions::text_table(std::span<const 
     put(total);
     put(4 * total);
     out.insert(out.end(), file.begin() + 24, file.begin() + 24 + offset_bytes);
-    for (Word id = count; id < first_text; ++id) put(u32(24));
-    Word at = length;
+    for (Word id = count; id < first_text; ++id) put(length);
+    Word at = length + static_cast<Word>(fallback.size());
     for (const auto& a : added) { put(at); at += Word(a.size()); }
     put(at);
     out.push_back(file[sizes + 4]);
     put(at);
     out.insert(out.end(), file.begin() + data, file.end());
+    out.insert(out.end(), fallback.begin(), fallback.end());
     for (const auto& a : added) out.insert(out.end(), a.begin(), a.end());
+    s.menu_text = menu_text;
+    s.title_text = title_text;
+    s.texts = std::move(texts);
+    s.value_text = std::move(value_text);
+    s.text_ready = true;
     return out;
 }
 

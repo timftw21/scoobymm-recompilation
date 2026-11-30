@@ -18,6 +18,16 @@ The library's `level\EP1\L01\gen\EP1L01.xbr` contains the original motion routin
 
 On the scripted first library ghost encounter, a temporary trace recorded individual actors' hover phase, height, and rotation arguments. At 120 Hz, the old per-update inputs advanced the hover at four times its 30 Hz rate and rotated the sampled pickups at 480°/s. With elapsed-time scaling, the median pickup speed was 120°/s at both 30 and 120 Hz. The hover advanced by 30 original increments per second at both rates, and its measured height stayed within ±0.15 world units. Measurements used consecutive updates of the same actor and excluded direction reversals when comparing phase increments.
 
+### Tomb room fog, green skulls and candle
+
+The 144 Hz capture `frame-17960601337351160-14164-0` contains actors from `level\EP1\L03A\gen\EP1L03A.xbr`. Floor fog actor `0x2A000067` is in state 1 of `planefog`. Its callback loads 0.3° in radians at module offset `0xD27`. Wisp source `0x2A0000D7` is in state 2 of `wispsourcenew` and parents the three skulls. Its callback loads 3° in radians at `0xE95`. Both rotate around the vertical axis through the XBE's `Rotate` entry at `0x0006BD70`. The disc index contains one distinct fog object and fifteen wisp source objects with these instructions.
+
+A native replay ran the captured actors' callbacks and measured their frame matrices over one simulated second. At 144 Hz the previous updates rotated the fog 43.19° and the skulls 431.95°. Scaling the two angular increments by elapsed simulation time gave 9.00° and 89.99° at each of 30, 60, 144 and 360 Hz.
+
+The candle has a different timing dependency. Its `Candle_Flamme` emitter creates a particle every 60 ms, and the captured lifetime is 210 ms. The Xbox particle manager emits at `0x00031370`, then ages and moves every particle at `0x000308C0` before the first draw. Size and color in `0x0002D6A0` depend on age. At 144 Hz a new flame particle could be shown at 6.94 ms old. At 30 Hz its first visible age was 33.33 ms. The brighter early samples made the flame flicker faster even though both rates produced 83 births in the same five-second interval.
+
+Windowed play now advances `Candle_Flamme` and `Candle_Halo` on the original 30 Hz clock. A six-second native replay started from the captured particle lists with a common random seed and fixed emitter parameters. All 180 successive flame and halo states matched the 30 Hz reference at 60, 144 and 360 Hz, including particle age, position and velocity. A replay alternating long, short and zero-length updates also matched the reference's final ages, positions, velocities and emission timers. These comparisons cover simulation state in the captured room.
+
 ## Widescreen verification
 
 The SDK creates its display color surfaces at 0x0011A0A8–0x0011A0E2. Each entry in the device's color-surface table points to an Xbox surface with a physical color address at offset 4. The player widens the final horizontal projection for draws to those surfaces and keeps shadow maps at their original shape. The RenderWare perspective frustum builder at 0x000A2990 reads its horizontal extent at 0x000A29F4, 0x000A29FA and 0x000A29FD. These extents widen for the scene cameras in the two slots processed by 0x00024060. Movie overlays are composed at the original scanout resolution before the player fits them to the display.
@@ -29,6 +39,12 @@ The engine also builds two sets of visibility planes in 0x000307F0 and 0x0004EDD
 All 37 indexed disc panels with `INGAME_MAIN_WIN` and `PAUSE_MAIN_WIN` assign their HUD rectangles before calling the naming stub at 0x00048300 through HUD API slot 0x28. The title panel registers `TITLE_MAIN_WIN` through the same slot. The renderer associates each widget's anchor with the draw commands emitted by 0x00077090. Nested radar markers inherit their parent's anchor. The library portrait, radar, and door prompt match their original edge margins in 640 × 480 and 854 × 480 captures. The pause panel uses its original 4:3 presentation. At 854 × 480 the centered pause image had 107 black pixels on each side and 99.8% of its pixels matched the 4:3 capture exactly.
 
 The main menu draws a 3D room behind its logo and controls. It uses the same widescreen projection as gameplay. At scanout 925 the 854 × 480 capture showed more of the doorway and wall on either side than the 640 × 480 capture. The purple part of the logo measured 301 × 94 pixels in both, and the highlighted “Start a New Game” label measured 168 × 14 pixels in both.
+
+### Wisp and candle visibility at the screen edges
+
+In capture `frame-17960628826132308-17912-0`, the small wisp's `Wisp_small_spirit` and `Wisp_small_halo` particles both project to Xbox raster x = 723.5. The 16:9 projection places them at x = 622.6 in the 640-pixel capture. Two Xbox sprite routines, `0x0002C500` and `0x00037F40`, rejected particle centers outside the original horizontal interval from −32 to 672 before submitting any vertices. The widened scene camera now extends both limits by half the extra raster width, retaining the original 32-pixel allowance. The tests use adjusted coordinates only for visibility. The sprite vertices retain their original positions and sizes.
+
+A native replay used the captured camera and particles from both wisp layers and a `Candle_Flamme` emitter. Each case supplied five particles to exercise the four-particle batch and its remainder. Both Xbox routines submitted all 30 vertices for the captured wisp at 16:9 and 21:9 and zero at 4:3. Moving the camera placed the candle at either edge, inside the ultrawide-only region, and beyond the visible region. Submission counts matched each aspect's bounds.
 
 ### Ultrawide 21:9
 

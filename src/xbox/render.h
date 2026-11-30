@@ -68,7 +68,7 @@ struct RenderState {
     std::array<std::uint32_t, 4> textures{}, texture_modes{}; // NV097 texture shader modes.
     std::array<std::uint32_t, 4> texture_sources{}, texture_clip{};
     std::array<std::uint32_t, 4> texture_address{0x030303, 0x030303, 0x030303, 0x030303};
-    std::array<std::uint32_t,4> texture_filter{}, texture_lod{};
+    std::array<std::uint32_t,4> texture_filter{}, texture_lod{}, texture_border_color{};
     std::array<bool, 4> alpha_kill{}, texture_alpha_one{};
     std::uint32_t combiner_control = 0;
     std::array<std::uint32_t, 8> color_inputs{}, alpha_inputs{}, color_outputs{}, alpha_outputs{};

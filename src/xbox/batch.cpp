@@ -218,6 +218,15 @@ ModuleObject read_module(Bytes object, std::string_view name) {
                 module.frame_step_operands.insert(value+11);
             if (spelling=="_Waving" && hex_bytes(slice(section,value+15,18))=="D9826C080000D88270080000D9926C080000")
                 module.frame_step_operands.insert(value+21);
+            // Both state callbacks pass a constant angle in radians to GameObj.Rotate.
+            if (spelling=="_planefogST_BASICMOVE_SET" || spelling=="_HugeWisp2_baseST_BASICMOVE_LOOP") {
+                const bool fog=spelling=="_planefogST_BASICMOVE_SET";
+                const auto angle=value+(fog ? 0x3B : 1);
+                const auto rotate=value+(fog ? 0x50 : 0x3F);
+                if (hex_bytes(slice(section,angle,2))=="D905" &&
+                    hex_bytes(slice(section,rotate,5))=="8B4278FFD0")
+                    module.frame_step_operands.insert(angle);
+            }
             if (spelling == "_" + std::string(name) + "Register") module.exports.emplace_back(value, logic_register_call);
             if (spelling == "_" + std::string(name) + "Constructor") module.exports.emplace_back(value, logic_constructor_call);
             if (spelling == "_" + std::string(name) + "Destructor") module.destructor = value;
@@ -2801,7 +2810,7 @@ int recompile_xbe(const Path& input, const Path& maps, const Path& output, bool 
     // the image, a kernel thunk, or an entry of a loaded and verified module.
     for (auto& [entry, unit] : program.units) for (auto& binding : unit.bindings) if (binding.kind == "runtime_dispatch") {
         built.at(entry).instructions.at(binding.address).address_taken_bound = true;
-        binding.kind = "address_taken";
+        binding.kind = "globally_bounded";
         binding.reason = "Address-taken XBE routine, kernel thunk or verified module entry";
     }
     for (auto& [entry, unit] : program.units) {
@@ -2870,7 +2879,7 @@ int recompile_xbe(const Path& input, const Path& maps, const Path& output, bool 
         if (!pair.second.sites.empty()) return true;
         return std::ranges::any_of(pair.second.bindings, [](const Site& site) {
             // Initial values and observed assignments do not bound future writes to callback slots.
-            return site.kind == "runtime_dispatch" || site.kind == "callback_slot";
+            return site.kind == "runtime_dispatch" || site.kind == "callback_slot" || site.kind == "globally_bounded";
         });
     });
     bool complete = false;

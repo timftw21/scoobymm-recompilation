@@ -211,7 +211,7 @@ VideoOverlay GuestGraphics::video_overlay() {
         throw std::runtime_error("Unsupported NV2A video overlay format");
     const auto address = reg(video_address);
     const auto bytes = std::size_t(pitch) * (height - 1) + ((width + 1) & ~1U) * 2;
-    const auto* data = static_cast<const std::byte*>(memory_.access(address,bytes));
+    const auto* data = static_cast<const std::byte*>(memory_.read_access(address,bytes));
     if (movie_matte_rows_ && window_ && window_->settings().aspect != AspectRatio::standard) {
         // Some shots extend into the encoded matte. Only trim near-black
         // rows, and remember the smaller matte through cuts and fades.
@@ -508,8 +508,8 @@ bool GuestGraphics::invoke(PlatformApi api, Cpu& cpu) {
             const auto address = memory_.load<Word>(descriptor + 4);
             const auto size = memory_.load<Word>(descriptor + 8), pitch = memory_.load<Word>(descriptor + 12);
             if (!size || !pitch || (pitch & 63)) throw NativeBoundary(cpu.eip, "Invalid tiled surface allocation");
-            memory_.access(address, size);
-            std::memmove(memory_.access(target, 24), memory_.access(descriptor, 24), 24);
+            memory_.read_access(address, size);
+            std::memmove(memory_.access(target, 24), memory_.read_access(descriptor, 24), 24);
             if (!(memory_.load<Word>(descriptor) & 0x80000000U)) {
                 memory_.store<Word>(target + 16, 0);
                 memory_.store<Word>(target + 20, 0);

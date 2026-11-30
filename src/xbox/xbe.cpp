@@ -3,6 +3,7 @@
 #include "target.h"
 
 #include <algorithm>
+#include <cstring>
 #include <stdexcept>
 
 namespace xbox_native {
@@ -109,14 +110,31 @@ void Xbe::load_preloaded(std::uint32_t guest_base, std::span<std::byte> guest) {
     std::ranges::fill(image, std::byte{});
     file_.read(0, image.first(headers_size_));
     for (const auto& section : sections_) {
-        if (section.flags & 2) {
-            load_section(section, image.subspan(section.address - base_, section.size));
-        }
+        if ((section.flags & 2) && !change_section_reference(section, guest_base, guest, true))
+            throw std::runtime_error("Invalid preloaded XBE section reference count");
     }
 }
 
-void Xbe::load_section(const Section& section, std::span<std::byte> destination) {
-    std::ranges::fill(destination, std::byte{});
-    file_.read(section.raw_offset, destination.first(std::min(section.size, section.raw_size)));
+bool Xbe::change_section_reference(const Section& section, std::uint32_t guest_base, std::span<std::byte> guest, bool acquire) {
+    const auto count_offset = section.header + 24 - guest_base;
+    auto count = u32(guest, count_offset);
+    if (acquire ? count == UINT32_MAX : count == 0) return false;
+    if (count == (acquire ? 0U : 1U)) {
+        if (acquire) {
+            auto destination = guest.subspan(section.address - guest_base, section.size);
+            const auto bytes = std::min(section.size, section.raw_size);
+            file_.read(section.raw_offset, destination.first(bytes));
+            std::ranges::fill(destination.subspan(bytes), std::byte{});
+        }
+        for (auto reference : {section.head_reference, section.tail_reference}) if (reference) {
+            const auto offset = reference - guest_base;
+            auto pages = u16(guest, offset);
+            pages = static_cast<std::uint16_t>(acquire ? pages + 1 : pages - 1);
+            std::memcpy(guest.data() + offset, &pages, sizeof(pages));
+        }
+    }
+    count = acquire ? count + 1 : count - 1;
+    std::memcpy(guest.data() + count_offset, &count, sizeof(count));
+    return true;
 }
 }

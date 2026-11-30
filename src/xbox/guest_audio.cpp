@@ -77,7 +77,7 @@ bool GuestAudio::set_data(Buffer& buffer, Word address, Word size) {
     if (!address && size && !owned) return false;
     if (owned) address = owned;
     try {
-        const auto bytes = size ? std::span(static_cast<const std::byte*>(memory_.access(address, size)), size) : Bytes{};
+        const auto bytes = size ? std::span(static_cast<const std::byte*>(memory_.read_access(address, size)), size) : Bytes{};
         audio_->data(buffer.voice, bytes, address);
     } catch (...) {
         release(owned);
@@ -161,7 +161,7 @@ Word GuestAudio::load_effects(Cpu& cpu, Word image, Word size, Word locations, W
     // The original SDK reads the image header at 0x800 and locates the map after its code and state.
     constexpr Word payload = 0x818, map_size = 32, scratch_base = 0xC000;
     if (!image || size < payload + 8 || size > 1024 * 1024) return invalid_argument;
-    const auto bytes = Bytes(static_cast<const std::byte*>(memory_.access(image, size)), size);
+    const auto bytes = Bytes(static_cast<const std::byte*>(memory_.read_access(image, size)), size);
     const auto map_offset = std::uint64_t{payload} + (std::uint64_t{u32(bytes, 0x804)} + u32(bytes, 0x80C)) * 4;
     if (map_offset > size - 8) return invalid_argument;
     const auto count = u32(bytes, map_offset), scratch = u32(bytes, map_offset + 4);
@@ -214,8 +214,8 @@ Word GuestAudio::load_effects(Cpu& cpu, Word image, Word size, Word locations, W
         }
         // The control program at 0xEA6F0 reads the decrypted image at scratch offset 0.
         // Its DMA descriptors use DSP scratch addresses, independently of the guest pointers above.
-        const auto kernel = Bytes(static_cast<const std::byte*>(memory_.access(0x000EA6F0,0x5cc)),0x5cc);
-        const auto decoded = Bytes(static_cast<const std::byte*>(memory_.access(base,map_offset)),static_cast<std::size_t>(map_offset));
+        const auto kernel = Bytes(static_cast<const std::byte*>(memory_.read_access(0x000EA6F0,0x5cc)),0x5cc);
+        const auto decoded = Bytes(static_cast<const std::byte*>(memory_.read_access(base,map_offset)),static_cast<std::size_t>(map_offset));
         const auto scratch_size = scratch_base + scratch;
         const auto match = std::ranges::find_if(prepared_effects_, [&](const PreparedEffect& effect) {
             return effect.scratch_size == scratch_size && std::ranges::equal(effect.kernel, kernel)
@@ -470,7 +470,7 @@ bool GuestAudio::invoke(PlatformApi api, Cpu& cpu, std::uint64_t checkpoints) {
         const Packet packet{memory_.load<Word>(input + 4), memory_.load<Word>(input + 8),
                             memory_.load<Word>(input + 12), memory_.load<Word>(input + 16)};
         if (!data || !packet.size) return done(3, invalid_argument);
-        const auto bytes = std::span(static_cast<const std::byte*>(memory_.access(data, packet.size)), packet.size);
+        const auto bytes = std::span(static_cast<const std::byte*>(memory_.read_access(data, packet.size)), packet.size);
         stream.pending.push_back(packet);
         try {
             audio_->queue_packet(stream.voice, bytes, data);

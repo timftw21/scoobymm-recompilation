@@ -290,10 +290,12 @@ void install_game_files(const std::filesystem::path& iso,const std::filesystem::
     if(std::filesystem::exists(settings)) {
         if(std::filesystem::file_size(settings)>256*1024) throw std::runtime_error("The existing settings.cfg exceeds 256 KiB.");
         std::ifstream input(settings,std::ios::binary);std::string line;
+        if(!input) throw std::runtime_error("Cannot read the retained settings file.");
         while(std::getline(input,line)) {
             if(line.ends_with('\r')) line.pop_back();
             if(!line.empty() && !line.starts_with("xbe=") && !line.starts_with("disc=")) preferences+=line+'\n';
         }
+        if(!input.eof() || input.bad()) throw std::runtime_error("Cannot finish reading the retained settings file.");
     }
     const auto disc_path=copy_disc?root/"data"/"local"/"game.iso":std::filesystem::absolute(iso).lexically_normal();
     const auto xbe=text_of(root/"data"/"local"/"default.xbe"),image_path=text_of(disc_path);
@@ -358,20 +360,35 @@ bool same_path(const std::filesystem::path& a,const std::filesystem::path& b) {
     return CompareStringOrdinal(left.c_str(),-1,right.c_str(),-1,TRUE)==CSTR_EQUAL;
 }
 bool linked(const std::filesystem::path& path) {return !same_path(std::filesystem::weakly_canonical(path),path);}
-bool empty_installation_folder(const std::filesystem::path& root) {
-    for(const auto& item:std::filesystem::directory_iterator(root))
-        if(!item.path().filename().native().starts_with(L".installing-")) return false;
+constexpr std::string_view staging_marker = "SCOOBYMM-STAGING-V1";
+bool owned_staging(const std::filesystem::path& path) {
+    constexpr std::wstring_view prefix = L".installing-";
+    const auto name = path.filename().wstring();
+    if (!name.starts_with(prefix) || name.size() == prefix.size() ||
+        name.find_first_not_of(L"0123456789", prefix.size()) != std::wstring::npos ||
+        linked(path) || !std::filesystem::is_directory(path)) return false;
+    const auto marker_file = path / ".setup-owner";
+    if (!std::filesystem::is_regular_file(marker_file) || linked(marker_file)) return false;
+    const auto expected = std::string(staging_marker) + '\n' + text_of(path.filename());
+    if (std::filesystem::file_size(marker_file) != expected.size()) return false;
+    std::string value(expected.size(), '\0');
+    return std::ifstream(marker_file, std::ios::binary).read(value.data(), value.size()) && value == expected;
+}
+bool available_destination(const std::filesystem::path& root) {
+    for (const auto& item : std::filesystem::directory_iterator(root)) {
+        const auto& path = item.path();
+        if (path.filename() == L".setup-lock" || owned_staging(path)) continue;
+        if (!same_path(path, root / "data") || linked(path) || !item.is_directory()) return false;
+        for (const auto& child : std::filesystem::directory_iterator(path))
+            if (!same_path(child.path(), path / "user") || linked(child.path()) || !child.is_directory()) return false;
+    }
     return true;
 }
 void remove_stale_staging(const std::filesystem::path& root) {
-    // The exclusive folder lock proves no other setup owns these directories.
     std::vector<std::filesystem::path> stale;
-    for(const auto& item:std::filesystem::directory_iterator(root)) {
-        const auto attributes=GetFileAttributesW(item.path().c_str());
-        if(item.path().filename().native().starts_with(L".installing-") && attributes!=INVALID_FILE_ATTRIBUTES &&
-           (attributes&FILE_ATTRIBUTE_DIRECTORY) && !(attributes&FILE_ATTRIBUTE_REPARSE_POINT)) stale.push_back(item.path());
-    }
-    for(const auto& path:stale) std::filesystem::remove_all(path);
+    for (const auto& item : std::filesystem::directory_iterator(root))
+        if (owned_staging(item.path())) stale.push_back(item.path());
+    for (const auto& path : stale) std::filesystem::remove_all(path);
 }
 void write_manifest(const std::filesystem::path& path,const std::set<std::filesystem::path>& files) {
     std::string text(marker);text+='\n';for(const auto& file:files) text+=text_of(file)+'\n';
@@ -393,7 +410,9 @@ void install(const std::filesystem::path& iso,const std::filesystem::path& chose
         throw std::runtime_error("Choose a shorter installation folder without links or junctions.");
     root=std::filesystem::weakly_canonical(root);
     if(same_path(module_path().parent_path(),root)) throw std::runtime_error("Run the downloaded Setup to update this installation.");
-    if(std::filesystem::exists(root) && !empty_installation_folder(root) && !std::filesystem::exists(root/"install-manifest.txt"))
+    std::filesystem::create_directories(root);
+    SetupLock lock(root);
+    if(!std::filesystem::exists(root/"install-manifest.txt") && !available_destination(root))
         throw std::runtime_error("Choose an empty folder, or the folder containing an existing installation.");
     const auto previous_files=std::filesystem::exists(root/"install-manifest.txt")?installed_files(root):std::set<std::filesystem::path>{};
     const auto entries=payload();
@@ -409,12 +428,10 @@ void install(const std::filesystem::path& iso,const std::filesystem::path& chose
     report(1,0,"Checking your game image");
     {auto disc=open_disc(iso);verified_executable(*disc);}
     cancellation();report(1,100,"Game image verified");
-    std::filesystem::create_directories(root);
     const auto uninstaller_bytes=std::filesystem::file_size(module_path());
     if(std::filesystem::space(root).available<payload_bytes+uninstaller_bytes+xbox_native::target::file_size+64*1024*1024)
         throw std::runtime_error(std::format("Setup needs {:.1f} GB of free space in the installation folder.",
             double(payload_bytes+uninstaller_bytes+64*1024*1024)/1e9));
-    SetupLock lock(root);
     remove_stale_staging(root);
     const auto staging=root/std::format(".installing-{}",GetCurrentProcessId());
     if(!std::filesystem::create_directory(staging)) throw std::runtime_error("An installation is already using this folder.");
@@ -427,6 +444,7 @@ void install(const std::filesystem::path& iso,const std::filesystem::path& chose
                 std::filesystem::remove_all(path,error);
         }
     } cleanup{staging,root};
+    xbox_native::write_text(staging/".setup-owner",std::string(staging_marker) + '\n' + text_of(staging.filename()));
     report(2,0,"Installing application files");extract_payload(staging,entries);
     report(3,0,"Preparing your game files");
     bool reuse_disc=false;

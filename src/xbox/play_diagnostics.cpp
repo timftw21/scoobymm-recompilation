@@ -163,7 +163,6 @@ struct PlayDiagnostics::Recording {
         std::uint32_t scanout;
         std::array<std::uint32_t, 2> window;
         double elapsed_ms, present_ms;
-        std::optional<double> cpu_ms;
         std::optional<std::uint64_t> cpu_cycles;
         GpuWork gpu_work;
         FrameCounters delta;
@@ -206,9 +205,11 @@ struct PlayDiagnostics::Recording {
         const auto now = Clock::now();
         const auto ticks = thread_ticks();
         const auto cycles = thread_cycles();
-        std::optional<double> cpu;
         std::optional<std::uint64_t> cycle_delta;
-        if (!skipped && ticks && previous_ticks) cpu = double(*ticks - *previous_ticks) / 10'000;
+        if (!skipped && ticks && previous_ticks) {
+            accounted_ticks += *ticks - *previous_ticks;
+            ++accounted_scanouts;
+        }
         if (!skipped && cycles && previous_cycles) cycle_delta = *cycles - *previous_cycles;
         const auto& a = counters.gpu;
         const auto& b = last.gpu;
@@ -219,7 +220,7 @@ struct PlayDiagnostics::Recording {
         if (last.engine && last.engine == counters.engine && counters.engine_updates >= last.engine_updates)
             engine_updates = counters.engine_updates - last.engine_updates;
         samples.push_back({counters.scanout, window, skipped ? 0 : milliseconds(now - boundary), skipped ? 0 : present_ms,
-            cpu, cycle_delta, std::exchange(gpu_work, {}), {counters.scanout - last.scanout, counters.presentations - last.presentations,
+            cycle_delta, std::exchange(gpu_work, {}), {counters.scanout - last.scanout, counters.presentations - last.presentations,
                 counters.overlays - last.overlays, counters.vblanks - last.vblanks, counters.checkpoints - last.checkpoints,
                 counters.audio_frames - last.audio_frames, gpu_delta}, engine_updates, skipped,
             engine_updates ? 1000.0 * (counters.engine_seconds - last.engine_seconds) : 0.0, std::exchange(submission_ms, 0.0),
@@ -251,7 +252,7 @@ struct PlayDiagnostics::Recording {
     }
 
     void write(const Path& directory, const DiagnosticOptions& options, std::string_view reason, const PlayerSettings& settings) const {
-        std::vector<double> elapsed, cpu, cycles, gpu_times, present, submission, idle, waits;
+        std::vector<double> elapsed, cycles, gpu_times, present, submission, idle, waits;
         std::uint64_t flips = 0, presentations = 0, overlays = 0, vblanks = 0, checkpoints = 0, audio_frames = 0;
         std::uint64_t updates = 0, update_samples = 0;
         std::uint64_t measured_presentations = 0, measured_flips = 0;
@@ -267,7 +268,6 @@ struct PlayDiagnostics::Recording {
                 submission.push_back(sample.submission_ms);
                 idle.push_back(sample.scheduler_idle_ms);
                 waits.push_back(sample.gpu_wait_ms);
-                if (sample.cpu_ms) cpu.push_back(*sample.cpu_ms);
                 if (sample.cpu_cycles) cycles.push_back(static_cast<double>(*sample.cpu_cycles));
                 if (sample.gpu_work.complete()) gpu_times.push_back(sample.gpu_work.ms);
             }
@@ -289,16 +289,14 @@ struct PlayDiagnostics::Recording {
                                values.size(), unit, stats.median, unit, stats.p99, unit, stats.average);
         };
         write_file(directory / "performance.csv", [&](std::ostream& out) {
-            out << "scanout,window_width,window_height,excluded,frame_ms,game_thread_cpu_ms,gpu_command_span_ms,present_ms,"
+            out << "scanout,window_width,window_height,excluded,frame_ms,gpu_command_span_ms,present_ms,"
                    "guest_flips,presentations,overlay_scanouts,guest_vblanks,guest_checkpoints,audio_frames,draws,vertices,gpu_submissions,engine_updates,simulation_ms,submission_ms,guest_fences,game_thread_cycles,scheduler_idle_ms,gpu_wait_ms\n";
             for (const auto& sample : samples) {
                 const auto& d = sample.delta;
                 out << sample.scanout << ',' << sample.window[0] << ',' << sample.window[1] << ',' << sample.skipped << ',';
-                if (sample.skipped) out << ",,,";
+                if (sample.skipped) out << ",,";
                 else {
                     out << sample.elapsed_ms << ',';
-                    if (sample.cpu_ms) out << *sample.cpu_ms;
-                    out << ',';
                     if (sample.gpu_work.complete()) out << sample.gpu_work.ms;
                     out << ',' << sample.present_ms;
                 }
@@ -314,6 +312,7 @@ struct PlayDiagnostics::Recording {
                 out << '\n';
             }
         });
+        const double cpu_ms = double(accounted_ticks) / 10'000;
         write_file(directory / "performance.txt", [&](std::ostream& out) {
             const auto stats = summarize(elapsed);
             out << std::format("Scooby-Doo! Mystery Mayhem\n{} scanouts measured, {} excluded for captures\n"
@@ -323,9 +322,10 @@ struct PlayDiagnostics::Recording {
                                elapsed.size(), samples.size() - elapsed.size(), stats.median, stats.p99,
                                measured_ms ? 1000 * elapsed.size() / measured_ms : 0,
                                flips, presentations, gpu_times.size(), elapsed.size());
+            if (accounted_scanouts) out << std::format("Game-thread CPU time {:.3f} ms over {} measured scanouts.\n", cpu_ms, accounted_scanouts);
         });
         write_file(directory / "performance.json", [&](std::ostream& out) {
-            out << "{\"format\":\"scoobymm-performance-v1\",\"reason\":" << json(reason)
+            out << "{\"format\":\"scoobymm-performance-v2\",\"reason\":" << json(reason)
                 << ",\"session_report\":" << json(path_text(options.session_report)) << ",\"processor\":" << json(processor)
                 << ",\"graphics_adapter\":" << json(adapter) << ",\"native_size\":" << dimensions(native) << "," << enhancements
                 << ",\"window_size\":" << dimensions(samples.empty() ? std::array<std::uint32_t, 2>{} : samples.back().window)
@@ -345,7 +345,9 @@ struct PlayDiagnostics::Recording {
                 << ",\"guest_checkpoints\":" << checkpoints << ",\"audio_frames\":" << audio_frames
                 << ",\"process_lifetime_peak_working_set_bytes\":" << peak_working
                 << ",\"recording_sampled_peak_private_bytes\":" << peak_private
-                << ",\"frame\":" << timing(elapsed) << ",\"game_thread_cpu\":" << timing(cpu)
+                << ",\"frame\":" << timing(elapsed) << ",\"game_thread_cpu\":" << std::format("{{\"scanouts\":{},\"total_ms\":{},\"average_ms\":{}}}",
+                    accounted_scanouts, accounted_scanouts ? std::to_string(cpu_ms) : "null",
+                    accounted_scanouts ? std::to_string(cpu_ms / accounted_scanouts) : "null")
                 << ",\"game_thread_cycles\":" << timing(cycles,"cycles")
                 << ",\"scheduler_idle\":" << timing(idle) << ",\"gpu_wait\":" << timing(waits)
                 << ",\"submission\":" << timing(submission)
@@ -360,6 +362,7 @@ struct PlayDiagnostics::Recording {
     FrameCounters first, last;
     Clock::time_point started, boundary, next_memory_sample{};
     std::optional<std::uint64_t> previous_ticks, previous_cycles;
+    std::uint64_t accounted_ticks{}, accounted_scanouts{};
     std::vector<Sample> samples;
     GpuWork gpu_work;
     std::optional<Clock::time_point> submission_started;

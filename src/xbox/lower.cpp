@@ -70,6 +70,16 @@ public:
     bool relocatable = false;
     const Instruction* active = nullptr;
 
+    bool billboard_batch() const {
+        return !relocatable && (function->entry == 0x2C500 || function->entry == 0x37F40);
+    }
+    bool billboard_clip_x(std::uint32_t address, bool left_edge) const {
+        // Both Xbox routines test four unrolled centers and then a single-particle tail.
+        constexpr std::array left{0xF9U,0x2FCU,0x50EU,0x719U,0x9A6U};
+        constexpr std::array right{0x121U,0x325U,0x537U,0x742U,0x9CEU};
+        return billboard_batch() && std::ranges::contains(left_edge ? left : right, address - function->entry);
+    }
+
     std::string pc(std::uint32_t offset) const {
         return relocatable ? "(code_base + " + constant(offset) + ")" : constant(offset);
     }
@@ -212,7 +222,7 @@ public:
             ins.mnemonic==ZYDIS_MNEMONIC_PUNPCKLWD || ins.mnemonic==ZYDIS_MNEMONIC_PUNPCKLDQ)?4U:8U;
         if(memory_operand) {
             if(memory_operand->size!=width*8) throw std::runtime_error("Unexpected MMX memory width");
-            pointer="memory.access("+address(*memory_operand)+','+std::to_string(width)+')';
+            pointer=std::string(memory_operand->actions & ZYDIS_OPERAND_ACTION_MASK_WRITE ? "memory.access(" : "memory.read_access(")+address(*memory_operand)+','+std::to_string(width)+')';
         }
         const bool register_write=register_operand==&instruction.operands[0];
         if(register_operand) {
@@ -228,7 +238,7 @@ public:
             (immediate?std::format("_{:02X}",immediate->imm.value.u):"");
         native_helpers[helper]=helper+" PROC\n    db 00Fh,"+std::format("0{:02X}h",ins.opcode)+
             (empty?"":std::format(",0{:02X}h",modrm))+(immediate?std::format(",0{:02X}h",immediate->imm.value.u):"")+"\n    ret\n"+helper+" ENDP\n";
-        native_declarations[helper]="extern \"C\" void "+helper+'('+(!pointer.empty()?"void*":"")+");\n";
+        native_declarations[helper]="extern \"C\" void "+helper+'('+(!pointer.empty() ? (register_write || (memory_operand && (memory_operand->actions & ZYDIS_OPERAND_ACTION_MASK_WRITE)) ? "void*" : "const void*") : "")+");\n";
         body << "    " << helper << '(' << pointer << ");\n";
         if(register_write) write(*register_operand,"mmx_word");
     }
@@ -245,9 +255,9 @@ public:
         native_helpers[helper] = helper + " PROC\n    movups xmm0,xmmword ptr [rcx]\n" +
             std::format("    db 00Fh,02Ah,0{:02X}h\n", modrm) +
             "    movups xmmword ptr [rcx],xmm0\n    ret\n" + helper + " ENDP\n";
-        native_declarations[helper] = "extern \"C\" void " + helper + (memory ? "(void*,void*);\n" : "(void*);\n");
+        native_declarations[helper] = "extern \"C\" void " + helper + (memory ? "(void*,const void*);\n" : "(void*);\n");
         body << "    " << helper << "(cpu.floating.xmm[" << xmm_register(dst.reg.value) << "].data()";
-        if (memory) body << ",memory.access(" << address(src) << ",8)";
+        if (memory) body << ",memory.read_access(" << address(src) << ",8)";
         body << ");\n";
         floating = true;
     }
@@ -273,7 +283,7 @@ public:
         if (status) assembly+="    movzx eax,ax\n";
         assembly+="    ret\n"+helper+" ENDP\n";
         native_helpers[helper]=assembly;
-        native_declarations[helper]="extern \"C\" "+std::string(status||compare_flags?"std::uint32_t ":"void ")+helper+'('+(memory?"void*":"")+");\n";
+        native_declarations[helper]="extern \"C\" "+std::string(status||compare_flags?"std::uint32_t ":"void ")+helper+'('+(memory ? (memory->actions & ZYDIS_OPERAND_ACTION_MASK_WRITE ? "void*" : "const void*") : "")+");\n";
         const bool control=waiting || mnemonic=="fnstsw" || mnemonic=="fnstcw" || mnemonic=="fldcw" ||
             mnemonic=="fnsave" || mnemonic=="frstor" || mnemonic=="fnstenv" || mnemonic=="fldenv" ||
             mnemonic=="fnclex" || mnemonic=="fninit" || mnemonic=="fnop";
@@ -286,11 +296,18 @@ public:
                     instruction.address == 0xA29FD) && memory->size == 32 && memory->mem.base == ZYDIS_REGISTER_ESI &&
                     memory->mem.index == ZYDIS_REGISTER_NONE && memory->mem.disp.value == 0x68)
                 body << "    auto fp_extent=xbox_native::camera_extent(cpu,memory,esi,0x68U); auto* fp_memory=&fp_extent;\n";
+            else if (memory->size == 32 && memory->mem.base == ZYDIS_REGISTER_EDI &&
+                     (mnemonic == "fld" || mnemonic == "fcomp") && billboard_clip_x(instruction.address, mnemonic == "fld")) {
+                body << "    auto clip_x=memory.load<std::uint32_t>(fp_address);\n"
+                     << "    if (billboard_padding != 0.f) clip_x=std::bit_cast<std::uint32_t>(std::bit_cast<float>(clip_x) "
+                     << (mnemonic == "fld" ? '+' : '-') << " billboard_padding);\n"
+                     << "    const auto* fp_memory=&clip_x;\n";
+            }
             else if (instruction.frame_step_operand) {
                 body << "    auto step=memory.load<std::uint32_t>(fp_address);\n"
                      << "    if (cpu.clock && cpu.clock->frame_step) step=cpu.clock->frame_step(cpu.clock->context,step);\n"
                      << "    auto* fp_memory=&step;\n";
-            } else body << "    auto* fp_memory=memory.access(fp_address," << memory->size/8 << ");\n";
+            } else body << "    auto* fp_memory=memory." << (memory->actions & ZYDIS_OPERAND_ACTION_MASK_WRITE ? "access" : "read_access") << "(fp_address," << memory->size/8 << ");\n";
         }
         if (!control) {
             body << "    cpu.floating.instruction=" << pc(instruction.address) << ";\n"
@@ -541,7 +558,7 @@ public:
             const auto& register_operand=operands[store?1:0];
             const auto storage="cpu.floating.xmm["+std::to_string(xmm_register(register_operand.reg.value))+"].data()+"+
                 (ins.mnemonic==ZYDIS_MNEMONIC_MOVHPS?"2":"0");
-            const auto mapped="memory.access("+address(memory_operand)+",8)";
+            const auto mapped=std::string(store ? "memory.access(" : "memory.read_access(")+address(memory_operand)+",8)";
             body << "    std::memcpy(" << (store?mapped:storage) << ',' << (store?storage:mapped) << ",8);\n";
             break;
         }
@@ -750,6 +767,9 @@ public:
             if (instruction.kernel_ordinal) body << "xbox_native::call_kernel<" << *instruction.kernel_ordinal << ">(cpu,memory);\n";
             else if (instruction.missing_target)
                 body << "throw xbox_native::NativeBoundary(cpu.eip, \"unmapped direct call\");\n";
+            else if (!relocatable && instruction.address==0x1C8E3 && instruction.target()==0x2BCF0)
+                body << "if (!cpu.clock || !cpu.clock->frame_step || !xbox_native::invoke_platform(cpu,memory,0x0002BCF0U))\n"
+                     << "        guest_0002BCF0(cpu, memory);\n";
             else if (instruction.target()) body << "guest_" << std::format("{:08X}", *instruction.target()) << "(cpu, memory);\n";
             else body << "xbox_native::invoke_native(cpu,memory,target);\n";
             body << "    if (cpu.eip != " << pc(next)
@@ -1008,6 +1028,9 @@ LoweredFunction lower(const Function& function) {
     if (function.relocatable) {
         out << "    const auto code_base = cpu.eip - " << (multiple_entries ? "entry" : constant(function.entry)) << ";\n";
     }
+    if (emitter.billboard_batch())
+        out << "    extern float billboard_clip_padding(const Cpu&, const Memory&);\n"
+               "    const float billboard_padding=billboard_clip_padding(cpu,memory);\n";
     if (std::ranges::any_of(function.instructions,[](const auto& pair){return !pair.second.caller_targets.empty();}))
         out<<"    const auto guest_caller=memory.load<std::uint32_t>(cpu.registers[esp]);\n";
     if (emitter.floating) out << "    FloatingScope floating_scope(cpu.floating);\n";

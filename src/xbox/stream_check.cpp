@@ -31,7 +31,7 @@ struct Replay {
             const auto input = memory.load<Word>(cpu.registers[esp] + 8);
             const auto source = memory.load<Word>(input), count = memory.load<Word>(input + 4);
             if (!count || count > r.dialogue.size() - r.bytes ||
-                std::memcmp(memory.access(source,count),r.dialogue.data() + r.bytes,count))
+                std::memcmp(memory.read_access(source,count),r.dialogue.data() + r.bytes,count))
                 throw std::runtime_error(std::format("Packet {} differs from {} at data offset {}",r.packets + 1,dialogue_path,r.bytes));
             r.bytes += count;
             ++r.packets;

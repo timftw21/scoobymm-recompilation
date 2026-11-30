@@ -7,6 +7,7 @@ namespace xbox_native {
 namespace {
 struct Window {
     std::int64_t first = INT64_MAX, end = INT64_MIN;
+    bool written = false;
 };
 struct Access {
     ZydisRegister base;
@@ -77,6 +78,7 @@ std::string lower_vertex_loop(const Function& function, std::uint32_t header) {
             const std::int64_t offset = *delta + (mem.disp.has_displacement ? mem.disp.value : 0);
             if (offset < INT32_MIN || offset > INT32_MAX) return {};
             auto& range = windows[mem.base];
+            range.written |= (operand.actions & ZYDIS_OPERAND_ACTION_MASK_WRITE) != 0;
             range.first = std::min(range.first,offset);
             range.end = std::max(range.end,offset+4);
             if (range.end-range.first > 4096) return {};
@@ -97,12 +99,12 @@ std::string lower_vertex_loop(const Function& function, std::uint32_t header) {
            "    std::uint16_t control; asm volatile(\"fnstcw %0\" : \"=m\"(control));\n"
            "    if ((control & 63) == 63) {\n";
     for (const auto& [base,range] : windows)
-        out << std::format("    const auto {0}_address = {1} + 0x{2:08X}U;\n    std::byte* {0};\n",
-                           window_name(base),ZydisRegisterGetString(base),static_cast<std::uint32_t>(range.first));
+        out << std::format("    const auto {0}_address = {1} + 0x{2:08X}U;\n    {3}std::byte* {0};\n",
+                           window_name(base),ZydisRegisterGetString(base),static_cast<std::uint32_t>(range.first),range.written ? "" : "const ");
     out << "    const bool mapped = [&] { try {\n";
     for (const auto& [base,range] : windows)
-        out << std::format("        {0} = static_cast<std::byte*>(memory.access({0}_address,{1}));\n",
-                           window_name(base),range.end-range.first);
+        out << std::format("        {0} = static_cast<{2}std::byte*>(memory.{3}({0}_address,{1}));\n",
+                           window_name(base),range.end-range.first,range.written ? "" : "const ",range.written ? "access" : "read_access");
     out << "        return true;\n    } catch (const std::runtime_error&) { return false; } }();\n    if (mapped) {\n";
     for (const auto* op : body) {
         const auto& ins = op->decoded;
@@ -126,8 +128,8 @@ std::string lower_vertex_loop(const Function& function, std::uint32_t header) {
         } else if (!pointer.empty()) {
             const auto mnemonic = ZydisMnemonicGetString(ins.mnemonic);
             const auto constraint = ins.mnemonic == ZYDIS_MNEMONIC_FSTP ? "\"+m\"" : ": \"m\"";
-            out << std::format("        asm volatile(\"{}s %0\" : {}(*reinterpret_cast<std::byte(*)[4]>({})));\n",
-                               mnemonic,constraint,pointer);
+            out << std::format("        asm volatile(\"{}s %0\" : {}(*reinterpret_cast<{}std::byte(*)[4]>({})));\n",
+                               mnemonic,constraint,ins.mnemonic == ZYDIS_MNEMONIC_FSTP ? "" : "const ",pointer);
         } else {
             const auto modrm = 0xC0 | (ins.raw.modrm.reg<<3) | ins.raw.modrm.rm;
             out << std::format("        asm volatile(\".byte 0x{:02X},0x{:02X}\" : : );\n",ins.opcode,modrm);

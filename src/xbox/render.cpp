@@ -149,7 +149,7 @@ D3D11_STENCIL_OP stencil_operation(std::uint32_t value) {
     default:throw std::runtime_error("Unsupported stencil operation");
     }
 }
-using PipelineKey = std::array<std::uint32_t, 36>;
+using PipelineKey = std::array<std::uint32_t, 38>;
 PipelineKey pipeline_key(const RenderState& state) {
     PipelineKey key{};
     std::size_t i = 0;
@@ -157,9 +157,11 @@ PipelineKey pipeline_key(const RenderState& state) {
          std::uint32_t(state.cull), std::uint32_t(state.front_ccw),
          state.depth_function, state.blend_source, state.blend_destination, state.blend_equation,
          state.cull_face, state.color_mask}) key[i++] = value;
-    for (unsigned n = 0; n < 4; ++n) for (auto value : {state.texture_address[n],state.texture_filter[n],state.texture_lod[n]}) key[i++] = value;
-    for(auto value : {std::uint32_t(state.stencil_test),state.stencil_function,state.stencil_read_mask,state.stencil_write_mask,
-        state.stencil_fail,state.stencil_depth_fail,state.stencil_pass,std::uint32_t(state.polygon_offset),
+    for (unsigned n = 0; n < 4; ++n) for (auto value : {state.texture_address[n],state.texture_filter[n],state.texture_lod[n],state.texture_border_color[n]}) key[i++] = value;
+    for(auto value : {std::uint32_t(state.stencil_test),state.stencil_test ? state.stencil_function : 0U,
+        state.stencil_test ? state.stencil_read_mask : 0U,state.stencil_test ? state.stencil_write_mask : 0U,
+        state.stencil_test ? state.stencil_fail : 0U,state.stencil_test ? state.stencil_depth_fail : 0U,
+        state.stencil_test ? state.stencil_pass : 0U,std::uint32_t(state.polygon_offset),
         std::bit_cast<std::uint32_t>(state.polygon_offset_scale),std::bit_cast<std::uint32_t>(state.polygon_offset_bias),std::uint32_t(state.scissor_test)}) key[i++]=value;
     return key;
 }
@@ -346,6 +348,7 @@ struct Renderer::Impl {
     std::uint32_t window_width=0,window_height=0;
     bool displaying=false;
     struct Pipeline {
+        std::uint64_t last_use{};
         ComPtr<ID3D11BlendState> blend;
         ComPtr<ID3D11DepthStencilState> depth;
         ComPtr<ID3D11RasterizerState> raster;
@@ -353,6 +356,8 @@ struct Renderer::Impl {
         std::array<D3D11_SAMPLER_DESC, 4> filters{}; // As the game configured them.
     };
     std::map<PipelineKey, Pipeline> pipelines;
+    std::uint64_t pipeline_use{};
+    const Pipeline& pipeline_for(const RenderState&);
     struct DrawBindings {
         const Pipeline* pipeline{};
         ID3D11InputLayout* layout{};
@@ -1442,9 +1447,15 @@ void Renderer::prepare(const RenderState& state) {
     auto& r = *impl_;
     if (r.recording) throw std::runtime_error("Prepare pipelines before frame submission");
     validate_fragment(state);
+    r.pipeline_for(state);
+}
+const Renderer::Impl::Pipeline& Renderer::Impl::pipeline_for(const RenderState& state) {
+    auto& r = *this;
     const auto key = pipeline_key(state);
-    if (r.pipelines.contains(key)) return;
-    if (r.pipelines.size() >= 1024) throw std::runtime_error("Pipeline cache limit reached");
+    if (auto found = pipelines.find(key); found != pipelines.end()) {
+        found->second.last_use = ++pipeline_use;
+        return found->second;
+    }
     Impl::Pipeline pipeline;
     D3D11_BLEND_DESC blend{};
     auto& output = blend.RenderTarget[0];
@@ -1498,6 +1509,7 @@ void Renderer::prepare(const RenderState& state) {
         sampler.AddressU = address_mode(state.texture_address[i] & 15);
         sampler.AddressV = address_mode((state.texture_address[i] >> 8) & 15);
         sampler.AddressW = address_mode((state.texture_address[i] >> 16) & 15);
+        std::ranges::copy(color(state.texture_border_color[i]), sampler.BorderColor);
         sampler.MaxAnisotropy = 1U << ((control >> 4) & 3);
         if (sampler.MaxAnisotropy > 1) sampler.Filter = D3D11_FILTER_ANISOTROPIC;
         sampler.ComparisonFunc = D3D11_COMPARISON_NEVER;
@@ -1505,7 +1517,13 @@ void Renderer::prepare(const RenderState& state) {
         const auto native = r.enhanced(sampler);
         checked(r.device->CreateSamplerState(&native, &pipeline.samplers[i]), "Sampler state");
     }
-    r.pipelines.emplace(key, std::move(pipeline));
+    if (pipelines.size() >= 1024) {
+        const auto oldest = std::ranges::min_element(pipelines, {}, [](const auto& item) { return item.second.last_use; });
+        if (bound.pipeline == &oldest->second) bound.pipeline = nullptr;
+        pipelines.erase(oldest);
+    }
+    pipeline.last_use = ++pipeline_use;
+    return pipelines.emplace(key, std::move(pipeline)).first->second;
 }
 std::uint32_t Renderer::prepare_program(const VertexProgram& program,bool launch) {
     auto& r=*impl_;
@@ -1761,9 +1779,7 @@ void Renderer::Impl::draw(const RenderState& state,Bytes vertex_bytes,std::size_
     if (!r.recording) throw std::runtime_error("Begin a frame before drawing");
     if (!vertex_count || vertex_count > Impl::max_vertices || input_indices.size() > Impl::max_vertices)
         throw std::runtime_error("Draw exceeds bounded vertex/index buffers");
-    const auto found = r.pipelines.find(pipeline_key(state));
-    if (found == r.pipelines.end()) throw std::runtime_error("Pipeline was not prepared before submission");
-    const auto& pipeline = found->second;
+    const auto& pipeline = pipeline_for(state);
     for (const auto index : input_indices) if (index >= vertex_count) throw std::runtime_error("Vertex index outside draw");
     const auto count = input_indices.empty() ? vertex_count : input_indices.size();
     D3D11_PRIMITIVE_TOPOLOGY topology;

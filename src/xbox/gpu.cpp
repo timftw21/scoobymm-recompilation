@@ -109,7 +109,7 @@ struct Gpu::Impl {
     Impl(Renderer& r,Memory& m,Gpu& o,std::uint32_t base,std::span<const GraphicsObject> profile,
          NotificationDelivery delivery):renderer(r),memory(m),owner(o),semaphore_base(base) {
         if (delivery == NotificationDelivery::polled)
-            notification_ram = static_cast<const std::byte*>(memory.access(base,notification_bytes));
+            notification_ram = static_cast<const std::byte*>(memory.read_access(base,notification_bytes));
         for(const auto& object:profile) {
             if(!object_classes.emplace(object.handle,object.kind).second) throw std::runtime_error("Duplicate native graphics object handle");
             object_state.emplace(object.handle,std::array<std::uint32_t,2048>{});
@@ -127,7 +127,7 @@ struct Gpu::Impl {
         return notification_ram && size && (start < base ? base-start < size : start-base < notification_bytes);
     }
     const void* read_dma(std::uint32_t address, std::size_t size) {
-        auto* data = memory.access(address,size);
+        auto* data = memory.read_access(address,size);
         if (ordered_notifications && overlaps_notifications(data,size)) poll(true);
         return data;
     }
@@ -345,6 +345,7 @@ struct Gpu::Impl {
             s.texture_modes[i]=(reg(0x1E70)>>(i*5))&31;
             s.texture_sources[i]=i<2?0:(reg(0x1E78)>>(8+i*4))&15;
             s.texture_clip[i]=(reg(0x17F8)>>(i*4))&15;s.texture_address[i]=reg(method+8);
+            s.texture_border_color[i]=reg(method+0x24);
             s.texture_filter[i]=reg(method+0x14) & 0x0FFF1FFF;
             s.texture_lod[i]=reg(method+12) & 0x3FFFFFF0;
             s.alpha_kill[i]=(reg(method+12)&4)!=0;
@@ -381,7 +382,7 @@ struct Gpu::Impl {
     // guest surface.
     bool spans_width(VertexSource source,std::uint32_t first,std::uint32_t count,std::uint32_t width) {
         const auto position=reg(0x1760)&255;
-        if((reg(0x1E94)&3)!=2 || !count || count>64 || (position&15)!=2 || !((position>>4)&15) ||
+        if((reg(0x1E94)&3)!=2 || !count || (position&15)!=2 || !((position>>4)&15) ||
            program.start+screen_program.size()>program.tokens.size() ||
            !std::equal(screen_program.begin(),screen_program.end(),program.tokens.begin()+program.start)) return false;
         const std::byte* data;
@@ -400,11 +401,14 @@ struct Gpu::Impl {
             data=static_cast<const std::byte*>(read_dma(static_cast<std::uint32_t>(address),std::size_t(count-1)*stride+4));
         }
         float low=std::numeric_limits<float>::infinity(),high=-low;
-        for(std::uint32_t vertex=0;vertex<count;++vertex) {
+        const auto vertices = source == VertexSource::elements ? indices.size() : count;
+        for (std::size_t i=0; i<vertices; ++i) {
+            const auto vertex = source == VertexSource::elements ? indices[i] - first : i;
             const auto x=real(read_fifo<std::uint32_t>(data+std::size_t(vertex)*stride))*constants[0][0]+constants[1][0];
             low=std::min(low,x);high=std::max(high,x);
+            if (low<=0 && high>=float(width)) return true;
         }
-        return low<=0 && high>=float(width);
+        return false;
     }
     void draw(std::uint32_t first,std::uint32_t count,VertexSource source=VertexSource::arrays) {
         const bool inlined = source == VertexSource::inline_data;
@@ -420,7 +424,7 @@ struct Gpu::Impl {
         // The title panel's model includes a blended, untextured four-vertex
         // strip behind the decorative meshes. It uses the fixed transform.
         const auto mode=reg(0x1E94)&3;
-        const bool menu_shade = title_backdrop && mode == 0 && render_state.blend && primitive == 6 && count == 4;
+        const bool menu_shade = title_backdrop && mode == 0 && render_state.blend && primitive == 6 && (source == VertexSource::elements ? indices.size() : count) == 4;
         const bool full_width = wide_target && !sampled_art && (menu_shade || spans_width(source,first,count,surface.width));
         if (wide_target && !full_width) {
             view.horizontal_scale = widescreen_scale;
@@ -535,7 +539,7 @@ struct Gpu::Impl {
         if(!source_pitch || !destination_pitch || source_pitch%bpp || destination_pitch%bpp ||
            sx+width>source_pitch/bpp || dx+width>destination_pitch/bpp || sy+height>4096 || dy+height>4096)
             throw std::runtime_error("Image blit rectangle exceeds its linear surfaces");
-        memory.access(source,std::size_t(sy+height-1)*source_pitch+std::size_t(sx+width)*bpp);
+        memory.read_access(source,std::size_t(sy+height-1)*source_pitch+std::size_t(sx+width)*bpp);
         memory.access(destination,std::size_t(dy+height-1)*destination_pitch+std::size_t(dx+width)*bpp);
         const auto find=[&](std::uint32_t address,std::uint32_t pitch) {
             return std::ranges::find_if(targets,[&](const auto& item) {
@@ -812,7 +816,7 @@ void Gpu::submit(std::uint32_t begin,std::uint32_t end,std::span<const HudAnchor
     ++g.statistics.submissions;
     // The submitted DMA range belongs to one push buffer. Validate it once
     // and read in place so semaphore writes to later words are still visible.
-    const auto* fifo = begin == end ? nullptr : static_cast<const std::byte*>(g.memory.access(begin,end-begin));
+    const auto* fifo = begin == end ? nullptr : static_cast<const std::byte*>(g.memory.read_access(begin,end-begin));
     g.fifo_reads_notifications = g.overlaps_notifications(fifo,end-begin);
     if (g.fifo_reads_notifications && g.ordered_notifications) g.poll(true);
     const auto next_word = [&] {

@@ -143,25 +143,28 @@ public:
             throw std::runtime_error("Guest page map is too small");
         blocked_pages_ = blocked;
     }
-    void* access(std::uint32_t address, std::size_t size) const { return pointer(address,size); }
+    // Mutable spans require write permission, including device and native-helper writes.
+    void* access(std::uint32_t address, std::size_t size) const { return pointer(address,size,true); }
+    const void* read_access(std::uint32_t address, std::size_t size) const { return pointer(address,size,false); }
+    static constexpr std::uint8_t inaccessible = 1, read_only = 2;
     void prefetch(std::uint32_t address) const {
         if(address>=base_ && static_cast<std::uint64_t>(address)-base_<bytes_.size())
             _mm_prefetch(reinterpret_cast<const char*>(bytes_.data()+address-base_),_MM_HINT_NTA);
     }
     template<class T> T exchange(std::uint32_t address,T value) {
-        auto* target=pointer(address,sizeof(T));
+        auto* target=pointer(address,sizeof(T),true);
         if constexpr(sizeof(T)==1) return static_cast<T>(xbox_exchange8(target,value));
         else if constexpr(sizeof(T)==2) return static_cast<T>(xbox_exchange16(target,value));
         else { static_assert(sizeof(T)==4); return xbox_exchange32(target,value); }
     }
     template<class T> T fetch_add(std::uint32_t address,T value) {
-        auto* target=pointer(address,sizeof(T));
+        auto* target=pointer(address,sizeof(T),true);
         if constexpr(sizeof(T)==1) return static_cast<T>(xbox_fetch_add8(target,value));
         else if constexpr(sizeof(T)==2) return static_cast<T>(xbox_fetch_add16(target,value));
         else { static_assert(sizeof(T)==4); return xbox_fetch_add32(target,value); }
     }
     template<class T> T compare_exchange(std::uint32_t address,T expected,T desired) {
-        auto* target=pointer(address,sizeof(T));
+        auto* target=pointer(address,sizeof(T),true);
         if constexpr(sizeof(T)==1) return static_cast<T>(xbox_compare_exchange8(target,expected,desired));
         else if constexpr(sizeof(T)==2) return static_cast<T>(xbox_compare_exchange16(target,expected,desired));
         else { static_assert(sizeof(T)==4); return xbox_compare_exchange32(target,expected,desired); }
@@ -169,7 +172,7 @@ public:
     template<class T> T load(std::uint32_t address) const {
         static_assert(std::is_unsigned_v<T>);
         static_assert(sizeof(T)<=8);
-        const auto* source = primary_pointer(address,sizeof(T));
+        const auto* source = primary_pointer(address,sizeof(T),false);
         if (!source) [[unlikely]] return static_cast<T>(load_mapped(address,sizeof(T)));
         T value;
         std::memcpy(&value,source,sizeof(T));
@@ -179,7 +182,7 @@ public:
     template<class T> void store(std::uint32_t address, T value) {
         static_assert(std::is_unsigned_v<T>);
         static_assert(sizeof(T)<=8);
-        auto* target = primary_pointer(address,sizeof(T));
+        auto* target = primary_pointer(address,sizeof(T),true);
         if (!target) [[unlikely]] return store_mapped(address,sizeof(T),value);
         if constexpr (std::endian::native == std::endian::big) value = std::byteswap(value);
         std::memcpy(target,&value,sizeof(T));
@@ -199,8 +202,8 @@ public:
             }
             return;
         }
-        auto* to = pointer(static_cast<std::uint32_t>(destination - displacement), size);
-        const auto* from = pointer(static_cast<std::uint32_t>(source - displacement), size);
+        auto* to = pointer(static_cast<std::uint32_t>(destination - displacement), size,true);
+        const auto* from = pointer(static_cast<std::uint32_t>(source - displacement), size,false);
         const auto dest = reinterpret_cast<std::uintptr_t>(to), src = reinterpret_cast<std::uintptr_t>(from);
         const auto distance = dest > src ? dest - src : src - dest;
         if (distance >= size || (descending ? dest >= src : dest <= src)) {
@@ -224,7 +227,7 @@ public:
             for(std::uint32_t i=0;i<count;++i) store<T>(destination+(descending?0U-i:i)*static_cast<std::uint32_t>(sizeof(T)),value);
             return;
         }
-        auto* to = pointer(static_cast<std::uint32_t>(destination - displacement), size);
+        auto* to = pointer(static_cast<std::uint32_t>(destination - displacement), size,true);
         if constexpr (sizeof(T) == 1) std::memset(to, value, static_cast<std::size_t>(size));
         else for (std::uint32_t i = 0; i < count; ++i) std::memcpy(to + i * sizeof(T), &value, sizeof(T));
     }
@@ -250,23 +253,23 @@ private:
         }
         return nullptr;
     }
-    std::byte* primary_pointer(std::uint32_t address, std::size_t size) const {
+    std::byte* primary_pointer(std::uint32_t address, std::size_t size, bool write) const {
         const auto offset = address - base_;
         // Most guest accesses fit on one committed RAM page. Even when the
         // subtraction wraps, a nonempty range below base cannot fit in RAM.
         if (size && size <= 4096U - (offset & 4095U) &&
             static_cast<std::uint64_t>(offset) + size <= bytes_.size() &&
-            (blocked_pages_.empty() || !blocked_pages_[offset >> 12])) [[likely]]
+            (blocked_pages_.empty() || !(blocked_pages_[offset >> 12] & (write ? inaccessible | read_only : inaccessible)))) [[likely]]
             return bytes_.data() + offset;
         return nullptr;
     }
-    std::byte* pointer(std::uint32_t address, std::size_t size) const {
-        if (auto* data = primary_pointer(address,size)) return data;
-        return mapped_pointer(address, size);
+    std::byte* pointer(std::uint32_t address, std::size_t size, bool write) const {
+        if (auto* data = primary_pointer(address,size,write)) return data;
+        return mapped_pointer(address, size,write);
     }
     std::uint64_t load_mapped(std::uint32_t address,unsigned width) const;
     void store_mapped(std::uint32_t address,unsigned width,std::uint64_t value);
-    std::byte* mapped_pointer(std::uint32_t address, std::size_t size) const;
+    std::byte* mapped_pointer(std::uint32_t address, std::size_t size, bool write) const;
     std::uint32_t base_;
     std::span<std::byte> bytes_;
     std::span<const std::uint8_t> blocked_pages_;
@@ -304,7 +307,7 @@ inline __m128 scalar_vector(std::uint32_t bits) {
 }
 inline __m128 load_vector(const Memory& memory,std::uint32_t address) {
     __m128 value;
-    std::memcpy(&value,memory.access(address,16),16);
+    std::memcpy(&value,memory.read_access(address,16),16);
     return value;
 }
 inline void store_vector(Memory& memory,std::uint32_t address,__m128 value,bool scalar) {

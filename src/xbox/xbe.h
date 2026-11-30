@@ -26,7 +26,7 @@ public:
     std::span<const KernelImport> imports() const { return imports_; }
     std::span<const Section> sections() const { return sections_; }
     void load_preloaded(std::uint32_t guest_base, std::span<std::byte> guest);
-    void load_section(const Section& section, std::span<std::byte> destination);
+    bool change_section_reference(const Section&, std::uint32_t guest_base, std::span<std::byte> guest, bool acquire);
 private:
     File file_;
     std::uint32_t base_ = 0, headers_size_ = 0;

@@ -5,6 +5,20 @@
 #include <atomic>
 
 namespace xbox_native {
+float billboard_clip_padding(const Cpu& cpu, const Memory& memory) {
+    if (!cpu.kernel || !cpu.kernel->camera_extent) return 0.f;
+    const auto camera = memory.load<std::uint32_t>(0x01F4E660);
+    if (!camera) return 0.f;
+    const auto authored = std::bit_cast<float>(memory.load<std::uint32_t>(camera + 0x68));
+    const auto visible = std::bit_cast<float>(camera_extent(cpu, memory, camera, 0x68));
+    if (!(visible > authored && authored > 0.f)) return 0.f;
+    // The Xbox projects into raster pixels before the GPU widens the picture
+    // about its center. Only the CPU's left and right rejection planes move.
+    const auto raster = memory.load<std::uint32_t>(camera + 0x60);
+    const auto width = memory.load<std::uint32_t>(raster + 0x0C);
+    return 0.5f * static_cast<float>(width) * ((visible - authored) / authored);
+}
+
 std::uint64_t Memory::load_mapped(std::uint32_t address,unsigned width) const {
     if (const auto* io = address >= io_floor_ ? find_io(address, width) : nullptr) {
         const auto offset = address - io->base;
@@ -13,7 +27,7 @@ std::uint64_t Memory::load_mapped(std::uint32_t address,unsigned width) const {
         return low | (std::uint64_t(io->read(io->context, offset + 4, 4)) << 32);
     }
     std::uint64_t value{};
-    std::memcpy(&value,mapped_pointer(address,width),width);
+    std::memcpy(&value,mapped_pointer(address,width,false),width);
     if constexpr (std::endian::native==std::endian::big) value=std::byteswap(value);
     return value;
 }
@@ -25,14 +39,14 @@ void Memory::store_mapped(std::uint32_t address,unsigned width,std::uint64_t val
         return;
     }
     if constexpr (std::endian::native==std::endian::big) value=std::byteswap(value);
-    std::memcpy(mapped_pointer(address,width),&value,width);
+    std::memcpy(mapped_pointer(address,width,true),&value,width);
 }
-std::byte* Memory::mapped_pointer(std::uint32_t address, std::size_t size) const {
+std::byte* Memory::mapped_pointer(std::uint32_t address, std::size_t size, bool write) const {
     const auto primary = [&](std::uint32_t offset) {
         if (!blocked_pages_.empty() && size) {
             const auto first = offset >> 12, last = static_cast<std::uint32_t>((offset + size - 1) >> 12);
-            if (std::ranges::any_of(blocked_pages_.subspan(first, last - first + 1), [](auto blocked) { return blocked != 0; }))
-                throw std::runtime_error(std::format("Guest memory access at 0x{:08X} crosses an uncommitted page", address));
+            if (std::ranges::any_of(blocked_pages_.subspan(first, last - first + 1), [write](auto flags) { return flags & (write ? inaccessible | read_only : inaccessible); }))
+                throw std::runtime_error(std::format("Guest memory access at 0x{:08X} violates page protection", address));
         }
         return bytes_.data() + offset;
     };
@@ -149,7 +163,7 @@ void dispatch_divide_fault(Cpu& cpu, Memory& memory, Word site) {
         cpu.flags = flags;
         cpu.eip = site;
         if (disposition == 0) {
-            std::memcpy(&state,memory.access(static_cast<Word>(context),sizeof(state)),sizeof(state));
+            std::memcpy(&state,memory.read_access(static_cast<Word>(context),sizeof(state)),sizeof(state));
             cpu.registers = {state.eax,state.ecx,state.edx,state.ebx,state.esp,state.ebp,state.esi,state.edi};
             cpu.flags = state.eflags;
             cpu.eip = state.eip;
