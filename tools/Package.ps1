@@ -71,7 +71,7 @@ try {
     Invoke-Checked cmake @('--install',$build,'--prefix',$stage,'--component','Runtime')
     $files=@(Get-ChildItem -LiteralPath $stage -File -Recurse | Sort-Object FullName)
     if($files.Count -lt 1 -or $files.Count -gt 128) {throw "The release must contain 1..128 files; found $($files.Count)."}
-    foreach($required in @('scoobymm.exe','knowledge\supported_target.json','THIRD_PARTY_NOTICES.txt','vcruntime140.dll','msvcp140.dll')) {
+    foreach($required in @('scoobymm.exe','knowledge\supported_target.json','LICENSE','THIRD_PARTY_NOTICES.txt','vcruntime140.dll','msvcp140.dll')) {
         if(!(Test-Path -LiteralPath (Join-Path $stage $required))) {throw "The release payload is missing $required."}
     }
     # Sign staged executables before hashing or compressing them. Keep valid

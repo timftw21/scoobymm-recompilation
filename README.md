@@ -158,3 +158,11 @@ Game code is translated ahead of time into native C++23. Xbox services use nativ
 - XboxDev, xemu, and Cxbx-Reloaded: documented system and graphics behavior used as research references.
 
 See [DESIGN.txt](DESIGN.txt), the [research notes](knowledge/), and [THIRD_PARTY_NOTICES.txt](THIRD_PARTY_NOTICES.txt) for requirements, evidence, and dependency notices. Disc images, extracted game assets, generated game sources, saves, and local diagnostics are intentionally excluded from this repository.
+
+## License
+
+Copyright (C) 2026 the Scooby-Doo! Mystery Mayhem recompilation contributors.
+
+This project is free software: you can redistribute it and/or modify it under the terms of the GNU General Public License as published by the Free Software Foundation, either version 3 of the License, or (at your option) any later version. It is distributed WITHOUT ANY WARRANTY; see [LICENSE](LICENSE) for the full terms. Third-party components keep their own licenses, listed in [THIRD_PARTY_NOTICES.txt](THIRD_PARTY_NOTICES.txt).
+
+The license covers this project's code only. It grants no rights to Scooby-Doo! Mystery Mayhem or its assets, which remain the property of their owners.

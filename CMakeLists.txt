@@ -205,7 +205,7 @@ if(XBOX_GENERATED_SOURCE)
     # media, extracted executables, settings, saves, reports or generated source.
     install(TARGETS scoobymm RUNTIME DESTINATION . COMPONENT Runtime)
     install(FILES knowledge/supported_target.json DESTINATION knowledge COMPONENT Runtime)
-    install(FILES THIRD_PARTY_NOTICES.txt DESTINATION . COMPONENT Runtime)
+    install(FILES LICENSE THIRD_PARTY_NOTICES.txt DESTINATION . COMPONENT Runtime)
     install(FILES resources/dsp56300-notices.txt DESTINATION resources COMPONENT Runtime)
     set(CMAKE_INSTALL_SYSTEM_RUNTIME_DESTINATION .)
     set(CMAKE_INSTALL_SYSTEM_RUNTIME_COMPONENT Runtime)
