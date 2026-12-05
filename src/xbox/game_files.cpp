@@ -95,9 +95,12 @@ void install_game_files(const GameFilesRequest& request, const InstallProgress& 
             }
             output.close();
         }
-        File check_file(extracted.path);
-        if (!same_digest(sha256(check_file, 0, check_file.size()), target::sha256))
-            throw std::runtime_error("Extracted game executable failed verification.");
+        {
+            // Closed before publishing: Windows cannot rename a file that is still open.
+            File check_file(extracted.path);
+            if (!same_digest(sha256(check_file, 0, check_file.size()), target::sha256))
+                throw std::runtime_error("Extracted game executable failed verification.");
+        }
         publish(extracted.path, executable);
         extracted.done = true;
     }
