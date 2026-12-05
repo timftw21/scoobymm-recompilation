@@ -1,0 +1,36 @@
+{
+  "version": 3,
+  "configurePresets": [
+    {
+      "name": "linux-base",
+      "hidden": true,
+      "generator": "Ninja",
+      "condition": { "type": "equals", "lhs": "${hostSystemName}", "rhs": "Linux" },
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Release",
+        "CMAKE_C_COMPILER": "clang",
+        "CMAKE_CXX_COMPILER": "clang++",
+        "CMAKE_LINKER_TYPE": "LLD",
+        "CMAKE_C_FLAGS_RELEASE": "-O2 -DNDEBUG",
+        "CMAKE_CXX_FLAGS_RELEASE": "-O2 -DNDEBUG",
+        "SCOOBYMM_BUILD_WORKERS": "1"
+      }
+    },
+    {
+      "name": "linux-tools",
+      "displayName": "Linux x86-64 generator and tool without the game",
+      "inherits": "linux-base",
+      "binaryDir": "${sourceDir}/build/linux/tools"
+    },
+    {
+      "name": "linux",
+      "displayName": "Linux x86-64 game and diagnostics tool (set XBOX_GENERATED_SOURCE)",
+      "inherits": "linux-base",
+      "binaryDir": "${sourceDir}/build/linux"
+    }
+  ],
+  "buildPresets": [
+    { "name": "linux-tools", "configurePreset": "linux-tools", "jobs": 1, "targets": ["native-recompiler"] },
+    { "name": "linux", "configurePreset": "linux", "jobs": 1, "targets": ["native-recompiler", "scoobymm"] }
+  ]
+}

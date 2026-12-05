@@ -1,13 +1,14 @@
 #include "gpu.h"
 #include "cpu.h"
 #include <d3d11.h>
-#include <wrl/client.h>
+#include "com_ptr.h"
 #include <algorithm>
 #include <chrono>
 #include <deque>
 #include <limits>
 #include <map>
 #include <optional>
+#include <thread>
 #include <tuple>
 #include <utility>
 
@@ -592,7 +593,7 @@ struct Gpu::Impl {
             if(status!=S_OK || !finished) {
                 if(!wait) return;
                 if(Clock::now()-start>=std::chrono::seconds(5)) throw std::runtime_error("Native GPU completion timed out");
-                SwitchToThread();continue;
+                std::this_thread::yield();continue;
             }
             const auto& completed=fences[fence_head];
             if(completed.address) {

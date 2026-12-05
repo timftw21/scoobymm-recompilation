@@ -10,6 +10,7 @@
 #include <algorithm>
 #include <array>
 #include <bit>
+#include <cctype>
 #include <cstring>
 #include <format>
 #include <limits>
@@ -158,6 +159,12 @@ std::string sha256(File& file, std::uint64_t offset, std::uint64_t length) {
 }
 std::string sha256(Bytes bytes) {
     return sha256_of([&](auto&& update) { update(bytes); });
+}
+
+bool same_digest(std::string_view a, std::string_view b) {
+    return a.size() == b.size() && std::ranges::equal(a, b, [](char x, char y) {
+        return std::toupper(static_cast<unsigned char>(x)) == std::toupper(static_cast<unsigned char>(y));
+    });
 }
 
 void write_text(const std::filesystem::path& output, std::string_view text) {

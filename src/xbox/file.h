@@ -31,5 +31,7 @@ std::string hex32(std::uint32_t value);
 std::string hex_bytes(Bytes bytes);
 std::string sha256(File& file, std::uint64_t offset, std::uint64_t size);
 std::string sha256(Bytes bytes);
+// Compares two hexadecimal digests without regard to case.
+bool same_digest(std::string_view a, std::string_view b);
 void write_text(const std::filesystem::path& output, std::string_view text);
 }

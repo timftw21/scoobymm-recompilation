@@ -3,6 +3,7 @@
 #include "disc.h"
 #include "guest_audio.h"
 #include "guest_graphics.h"
+#include "host.h"
 #include "kernel_names.h"
 #include "platform_bindings.h"
 #include "logic_exports.h"
@@ -27,9 +28,8 @@
 #include <optional>
 #include <set>
 #include <sstream>
+#include <system_error>
 #include <utility>
-#include <Windows.h>
-#include <bcrypt.h>
 
 namespace xbox_native {
 namespace {
@@ -52,6 +52,9 @@ Word share_required(Word access) {
            ((access & delete_access) ? share_delete : 0U);
 }
 constexpr Word wait_timeout = 0x00000102;
+// The Xbox kernel takes the Win32 page protection values.
+constexpr Word page_noaccess = 0x01, page_readonly = 0x02, page_writecopy = 0x08, page_execute = 0x10,
+               page_execute_read = 0x20, page_execute_writecopy = 0x80;
 constexpr std::string_view cdrom = "\\DEVICE\\CDROM0", disk = "\\DEVICE\\HARDDISK0\\PARTITION1";
 constexpr std::string_view disk_prefix = "\\DEVICE\\HARDDISK0\\PARTITION";
 constexpr Word cache_partitions = 3, cache_capacity = 128 * 1024 * 1024;
@@ -70,10 +73,6 @@ bool boot_movie(std::string_view relative) {
             if (name == movie) return true;
     }
     return false;
-}
-
-std::uint64_t file_time(FILETIME value) {
-    return (std::uint64_t{value.dwHighDateTime} << 32) | value.dwLowDateTime;
 }
 
 bool persistent_path(std::string_view path) {
@@ -274,21 +273,19 @@ public:
     }
 
     int run(std::ostream& output = std::cout) {
-        const bool converted = !IsThreadAFiber();
-        scheduler_ = converted ? ConvertThreadToFiberEx(nullptr, FIBER_FLAG_FLOAT_SWITCH) : GetCurrentFiber();
+        const bool converted = !host::thread_is_fiber();
+        scheduler_ = converted ? host::convert_thread_to_fiber() : host::current_fiber();
         if (!scheduler_) throw std::runtime_error("Cannot start the native guest scheduler");
         struct SchedulerScope {
             OfflineBoot& boot;
             bool converted;
             ~SchedulerScope() {
                 boot.stop_threads();
-                if (converted) ConvertFiberToThread();
+                if (converted) host::convert_fiber_to_thread();
             }
         } scheduler_scope{*this, converted};
         if (window_) {
-            FILETIME now;
-            GetSystemTimePreciseAsFileTime(&now);
-            epoch_ = file_time(now);
+            epoch_ = host::file_time_now();
             window_->begin();
         }
         auto& boot_thread = create(image_.entry, 0, 0, image_.stack_commit, 0, false);
@@ -426,7 +423,7 @@ private:
     std::vector<Word> shutdown_registrations_;
     KernelServices services_;
     CandleTiming candle_timing_;
-    GuestClock clock_{this, [](void* context) {
+    GuestClock clock_{this, [](void* context) -> std::uint64_t {
         auto& boot = *static_cast<OfflineBoot*>(context);
         const auto now = boot.interrupt_time();
         return now / 10000000 * 733333333ULL + now % 10000000 * 733333333ULL / 10000000;
@@ -465,7 +462,7 @@ private:
     std::uint64_t epoch_ = 133801632000000000ULL;
     std::filesystem::path storage_;
     Word language_;
-    std::unique_ptr<void, decltype(&CloseHandle)> storage_lock_{nullptr, CloseHandle};
+    host::LockFile storage_lock_;
     std::array<std::byte,16> storage_key_{};
     Word storage_volume_serial_{};
     bool storage_dirty_{};
@@ -622,7 +619,7 @@ private:
         memory_.store(sp, return_address);
         memory_.store(sp + 4, system ? routine : context);
         if (system) memory_.store(sp + 8, context);
-        thread.fiber = CreateFiberEx(0, 8 * 1024 * 1024, FIBER_FLAG_FLOAT_SWITCH, fiber_entry, &thread);
+        thread.fiber = host::create_fiber(8 * 1024 * 1024, fiber_entry, &thread);
         if (!thread.fiber) {
             thread.exited = true;
             retire_thread(thread);
@@ -631,10 +628,10 @@ private:
         return thread;
     }
 
-    static void WINAPI fiber_entry(void* parameter) {
+    static void fiber_entry(void* parameter) {
         auto& thread = *static_cast<Thread*>(parameter);
         thread.boot->run_thread(thread);
-        SwitchToFiber(thread.boot->scheduler_);
+        host::switch_to_fiber(thread.boot->scheduler_);
         std::terminate();
     }
 
@@ -657,14 +654,14 @@ private:
     void yield(Cpu& cpu) {
         if (memory_.load<std::uint8_t>(cpu.fs_base + 0x24) > 1)
             throw NativeBoundary(cpu.eip, "Guest DPC attempted a blocking wait");
-        SwitchToFiber(scheduler_);
+        host::switch_to_fiber(scheduler_);
         if (stopping_) throw ThreadExit{0xC0000120};
     }
 
     void schedule();
     void retire_thread(Thread& thread) {
         if (!thread.exited) return;
-        if (thread.fiber) DeleteFiber(std::exchange(thread.fiber,nullptr));
+        if (thread.fiber) host::delete_fiber(std::exchange(thread.fiber,nullptr));
         if (&thread == &threads_.front() || !thread.stack_bytes || thread.waiters ||
             std::ranges::any_of(handles_,[&](const auto& h){return h.second == &thread;})) return;
         auto base = thread.object & 0x7FFFFFFFU;
@@ -694,9 +691,9 @@ private:
             if (!thread.fiber) continue;
             if (thread.started && !thread.exited) {
                 current_ = &thread;
-                SwitchToFiber(thread.fiber);
+                host::switch_to_fiber(thread.fiber);
             }
-            DeleteFiber(thread.fiber);
+            host::delete_fiber(thread.fiber);
         }
     }
 
@@ -863,16 +860,13 @@ private:
 void OfflineBoot::open_storage() {
     storage_ = std::filesystem::absolute(storage_).lexically_normal();
     std::filesystem::create_directories(storage_);
-    const auto lock = CreateFileW((storage_ / L"playtest.lock").c_str(), GENERIC_READ | GENERIC_WRITE | DELETE,
-                                  0, nullptr, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL | FILE_FLAG_DELETE_ON_CLOSE, nullptr);
-    if (lock == INVALID_HANDLE_VALUE) throw std::runtime_error("Cannot lock playtest storage: " + path_text(storage_));
-    storage_lock_.reset(lock);
+    if (!storage_lock_.open(storage_ / "playtest.lock")) throw std::runtime_error("Cannot lock playtest storage: " + path_text(storage_));
     const auto path = storage_ / "saves.bin";
     const auto key = storage_ / "storage.key";
     if (!std::filesystem::exists(key)) {
         if (std::filesystem::exists(path)) throw std::runtime_error("The playtest save archive requires its original storage.key");
-        if (BCryptGenRandom(nullptr,reinterpret_cast<PUCHAR>(storage_key_.data()),static_cast<ULONG>(storage_key_.size()),
-                            BCRYPT_USE_SYSTEM_PREFERRED_RNG) < 0) throw std::runtime_error("Cannot create the playtest save identity");
+        try { host::random_bytes(storage_key_.data(), storage_key_.size()); }
+        catch (const std::exception&) { throw std::runtime_error("Cannot create the playtest save identity"); }
         write_text(key,{reinterpret_cast<const char*>(storage_key_.data()),storage_key_.size()});
     } else {
         File identity(key);
@@ -898,10 +892,9 @@ void OfflineBoot::open_storage() {
         throw std::runtime_error("Unknown playtest save archive format");
     FileTimes legacy_times;
     if (legacy) {
-        WIN32_FILE_ATTRIBUTE_DATA attributes{};
-        if (!GetFileAttributesExW(path.c_str(), GetFileExInfoStandard, &attributes))
-            throw std::runtime_error("Cannot read playtest save archive timestamps");
-        const auto timestamp = file_time(attributes.ftLastWriteTime);
+        std::uint64_t timestamp;
+        try { timestamp = host::file_write_time(path); }
+        catch (const std::exception&) { throw std::runtime_error("Cannot read playtest save archive timestamps"); }
         legacy_times = {timestamp, timestamp, timestamp, timestamp};
     }
     const auto count = u32(header, save_magic.size());
@@ -938,7 +931,7 @@ void OfflineBoot::flush_storage() {
     const auto count = std::ranges::count_if(directories_,persistent_path) +
         std::ranges::count_if(scratch_files_,[](const auto& entry) { return persistent_path(entry.first); });
     if (count > archive_entries) throw std::runtime_error("Playtest saves exceed the entry limit");
-    const auto pending = storage_ / std::format("saves-{}.tmp", GetCurrentProcessId());
+    const auto pending = storage_ / std::format("saves-{}.tmp", host::process_id());
     std::ofstream out(pending,std::ios::binary | std::ios::noreplace);
     if (!out) throw std::runtime_error("Cannot create a playtest save archive");
     const auto word = [&](Word value) { out.write(reinterpret_cast<const char*>(&value),sizeof(value)); };
@@ -960,10 +953,12 @@ void OfflineBoot::flush_storage() {
         }
         const auto size = out.tellp();
         out.close();
-        if (!out || size < 0 || size > cache_capacity ||
-            !MoveFileExW(pending.c_str(),(storage_ / L"saves.bin").c_str(),MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
-            throw std::runtime_error("Cannot commit playtest saves: " + path_text(storage_));
+        bool committed = out && size >= 0 && size <= cache_capacity;
+        if (committed) {
+            try { host::replace_file(pending, storage_ / "saves.bin"); }
+            catch (const std::system_error&) { committed = false; }
         }
+        if (!committed) throw std::runtime_error("Cannot commit playtest saves: " + path_text(storage_));
     } catch (...) {
         if (out.is_open()) out.close();
         std::error_code error;
@@ -976,7 +971,7 @@ void OfflineBoot::flush_storage() {
 void OfflineBoot::schedule() {
     for (;;) {
         if (window_) {
-            if (!window_->poll()) {quit_ = true; return;}
+            if (!window_->poll() || window_->restart_due(graphics_.scanouts())) {quit_ = true; return;}
             audio_.output_gain(window_->gain());
         }
         if (diagnostics_) diagnostics_->poll();
@@ -1010,7 +1005,7 @@ void OfflineBoot::schedule() {
         if (selected) {
             current_ = selected;
             last_cpu_ = &selected->cpu;
-            SwitchToFiber(selected->fiber);
+            host::switch_to_fiber(selected->fiber);
             if (selected->exited) retire_thread(*selected);
             if (thread_failure_) std::rethrow_exception(thread_failure_);
             continue;
@@ -1020,7 +1015,7 @@ void OfflineBoot::schedule() {
             throw NativeBoundary(last_cpu_->eip, "All guest threads are waiting without a signal source");
         if (window_) {
             const auto start = window_->time();
-            Sleep(1);
+            host::sleep_milliseconds(1);
             scheduler_idle_ticks_ += window_->time() - start;
         }
         else idle_time_ += next_due - now;
@@ -1592,11 +1587,10 @@ void OfflineBoot::service(unsigned ordinal, Cpu& cpu) {
     }
     case 305: {
         const auto time = memory_.load<std::uint64_t>(arg(0));
-        const FILETIME value{static_cast<DWORD>(time), static_cast<DWORD>(time >> 32)};
-        SYSTEMTIME fields{};
-        if (!FileTimeToSystemTime(&value, &fields)) break;
-        const std::uint16_t packed[]{fields.wYear, fields.wMonth, fields.wDay, fields.wHour,
-                                     fields.wMinute, fields.wSecond, fields.wMilliseconds, fields.wDayOfWeek};
+        const auto fields = host::utc_fields(time);
+        if (!fields) break;
+        const std::uint16_t packed[]{fields->year, fields->month, fields->day, fields->hour,
+                                     fields->minute, fields->second, fields->millisecond, fields->weekday};
         std::memcpy(memory_.access(arg(1), sizeof(packed)), packed, sizeof(packed));
         return finish(cpu, 2);
     }
@@ -1642,10 +1636,9 @@ void OfflineBoot::service(unsigned ordinal, Cpu& cpu) {
         return finish(cpu, 5, 0);
     }
     case 301: {
-        using Convert = ULONG (WINAPI*)(LONG);
-        static const auto convert = reinterpret_cast<Convert>(GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "RtlNtStatusToDosError"));
-        if (!convert) break;
-        return finish(cpu, 1, convert(std::bit_cast<LONG>(arg(0))));
+        const auto error = host::dos_error(arg(0));
+        if (!error) break;
+        return finish(cpu, 1, *error);
     }
     case 312:
         return unwind_guest(cpu, memory_, arg(0), arg(1), arg(2), arg(3));
@@ -2185,10 +2178,10 @@ void OfflineBoot::service(unsigned ordinal, Cpu& cpu) {
         const auto protect = arg(4);
         const auto mode = protect & 0xFF;
         if (!std::has_single_bit(mode) || (protect & ~0x6FFU) || (protect & 0x600) == 0x600 ||
-            mode == PAGE_WRITECOPY || mode == PAGE_EXECUTE_WRITECOPY)
+            mode == page_writecopy || mode == page_execute_writecopy)
             return finish(cpu, 5, 0xC0000045); // STATUS_INVALID_PAGE_PROTECTION
-        const auto access = mode == PAGE_NOACCESS ? Memory::inaccessible :
-            mode == PAGE_READONLY || mode == PAGE_EXECUTE || mode == PAGE_EXECUTE_READ ? Memory::read_only : 0;
+        const auto access = mode == page_noaccess ? Memory::inaccessible :
+            mode == page_readonly || mode == page_execute || mode == page_execute_read ? Memory::read_only : 0;
         const auto rounded = align_up(size + (requested & (page - 1)), page);
         const auto aligned = requested & ~(page - 1);
         auto base = aligned;

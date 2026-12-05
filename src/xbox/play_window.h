@@ -45,6 +45,7 @@ public:
     std::uint64_t time() const;
     void begin();
     bool poll();
+    bool restart_due(std::uint32_t scanout); // True once a scripted --restart-at-scanout is reached.
     DiagnosticKeys take_diagnostic_keys();
     void notify(Notice, std::string_view title, std::string_view detail = {});
     const GamepadState& input() const { return state_; }

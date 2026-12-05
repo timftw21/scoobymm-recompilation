@@ -31,7 +31,7 @@ struct PlayOptions : PlayerSettings {
     std::string settings_error;
     std::uint32_t capture_index = 1, frames = 0;
     std::uint32_t language = 1;
-    std::uint32_t refresh_at = 0;
+    std::uint32_t refresh_at = 0, restart_at = 0; // Scripted: change the cap, or request Restart game, at that scanout.
     int scripted_rate = 0;
     bool hidden = false, launcher = false;
     bool restart = false; // Set when the player chose Restart game.

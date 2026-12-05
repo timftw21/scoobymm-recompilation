@@ -8,10 +8,17 @@
 #include <iostream>
 #include <optional>
 #include <stdexcept>
+#ifdef _WIN32
 #include <Windows.h>
-#include <d3d11.h>
 #include <psapi.h>
-#include <wrl/client.h>
+#else
+#include <ctime>
+#include <fstream>
+#include <string>
+#endif
+#include <d3d11.h>
+#include "com_ptr.h"
+#include "host.h"
 
 namespace xbox_native {
 namespace {
@@ -24,6 +31,7 @@ double milliseconds(Clock::duration duration) {
     return std::chrono::duration<double, std::milli>(duration).count();
 }
 
+#ifdef _WIN32
 std::optional<std::uint64_t> thread_ticks() {
     FILETIME creation, exit, kernel, user;
     if (!GetThreadTimes(GetCurrentThread(), &creation, &exit, &kernel, &user)) return {};
@@ -38,6 +46,27 @@ std::optional<std::uint64_t> thread_cycles() {
     if (!QueryThreadCycleTime(GetCurrentThread(), &cycles)) return {};
     return cycles;
 }
+#else
+// CPU time of this thread in 100 ns ticks, like Windows. Linux has no
+// per-thread cycle counter without perf privileges, so cycles stay unreported.
+std::optional<std::uint64_t> thread_ticks() {
+    timespec time{};
+    if (clock_gettime(CLOCK_THREAD_CPUTIME_ID, &time)) return {};
+    return std::uint64_t(time.tv_sec) * 10'000'000 + std::uint64_t(time.tv_nsec) / 100;
+}
+
+std::optional<std::uint64_t> thread_cycles() { return {}; }
+
+// One "Key:   value kB" field of /proc/self/status, in bytes.
+std::optional<std::size_t> process_status_bytes(std::string_view key) {
+    std::ifstream status("/proc/self/status");
+    for (std::string line; std::getline(status, line);) {
+        if (!line.starts_with(key) || line.size() <= key.size() || line[key.size()] != ':') continue;
+        return std::size_t(std::strtoull(line.c_str() + key.size() + 1, nullptr, 10)) * 1024;
+    }
+    return {};
+}
+#endif
 
 void write_file(const std::filesystem::path& path, const auto& write) {
     std::ofstream file(path, std::ios::binary | std::ios::noreplace);
@@ -47,10 +76,20 @@ void write_file(const std::filesystem::path& path, const auto& write) {
 }
 
 std::string processor_name() {
+#ifdef _WIN32
     char name[256]{};
     DWORD size = sizeof(name);
     if (RegGetValueA(HKEY_LOCAL_MACHINE, "HARDWARE\\DESCRIPTION\\System\\CentralProcessor\\0",
                      "ProcessorNameString", RRF_RT_REG_SZ, nullptr, name, &size) == ERROR_SUCCESS) return name;
+#else
+    std::ifstream cpuinfo("/proc/cpuinfo");
+    for (std::string line; std::getline(cpuinfo, line);) {
+        if (!line.starts_with("model name")) continue;
+        const auto colon = line.find(':');
+        if (colon != line.npos && line.find_first_not_of(" \t", colon + 1) != line.npos)
+            return line.substr(line.find_first_not_of(" \t", colon + 1));
+    }
+#endif
     return {};
 }
 
@@ -243,11 +282,17 @@ struct PlayDiagnostics::Recording {
     }
 
     void sample_memory(Clock::time_point now = Clock::now()) {
+#ifdef _WIN32
         PROCESS_MEMORY_COUNTERS_EX memory{};
         if (K32GetProcessMemoryInfo(GetCurrentProcess(), reinterpret_cast<PROCESS_MEMORY_COUNTERS*>(&memory), sizeof(memory))) {
             peak_working = std::max(peak_working, memory.PeakWorkingSetSize);
             peak_private = std::max(peak_private, memory.PrivateUsage);
         }
+#else
+        // VmHWM is the lifetime peak resident set; VmData is private writable memory.
+        if (const auto resident = process_status_bytes("VmHWM")) peak_working = std::max(peak_working, *resident);
+        if (const auto data = process_status_bytes("VmData")) peak_private = std::max(peak_private, *data);
+#endif
         next_memory_sample = now + std::chrono::milliseconds(500);
     }
 
@@ -387,7 +432,7 @@ PlayDiagnostics::Path PlayDiagnostics::directory(std::string_view prefix, const 
     std::filesystem::create_directories(options_.root);
     const auto stamp = std::chrono::system_clock::now().time_since_epoch().count();
     for (unsigned suffix = 0;; ++suffix) {
-        auto path = options_.root / std::format("{}-{}-{}-{}", prefix, stamp, GetCurrentProcessId(), suffix);
+        auto path = options_.root / std::format("{}-{}-{}-{}", prefix, stamp, host::process_id(), suffix);
         if (std::filesystem::create_directory(path)) return path;
     }
 }

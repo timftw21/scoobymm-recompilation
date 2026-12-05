@@ -64,7 +64,7 @@ public:
     std::set<std::uint32_t> loop_headers;
     const Function* function = nullptr;
     std::set<std::uint32_t> jump_continuations;
-    std::map<std::string,std::string> native_helpers;
+    std::map<std::string,NativeHelper> native_helpers;
     std::map<std::string,std::string> native_declarations;
     std::ostringstream body;
     bool relocatable = false;
@@ -195,9 +195,8 @@ public:
             const auto immediate = extract ? instruction.operands[2].imm.value.u : 0;
             const auto modrm = 0xC0U | (source.reg.value - ZYDIS_REGISTER_MM0);
             const auto helper = std::format("xbox_mmx_result_{:02X}_{:02X}_{:02X}", ins.opcode, modrm, immediate);
-            native_helpers[helper] = helper + " PROC\n    db 00Fh," +
-                std::format("0{:02X}h,0{:02X}h", ins.opcode, modrm) +
-                (extract ? std::format(",0{:02X}h", immediate) : "") + "\n    ret\n" + helper + " ENDP\n";
+            native_helpers[helper] = {{0x0F, std::uint8_t(ins.opcode), std::uint8_t(modrm)}, {}, {}, 0};
+            if (extract) native_helpers[helper].bytes.push_back(std::uint8_t(immediate));
             native_declarations[helper] = "extern \"C\" std::uint32_t " + helper + "();\n";
             floating = true;
             write(instruction.operands[0], helper + "()");
@@ -236,8 +235,10 @@ public:
         const bool empty=ins.mnemonic==ZYDIS_MNEMONIC_EMMS;
         const auto helper=(empty?std::string("xbox_mmx_77"):std::format("xbox_mmx_{:02X}{:02X}",ins.opcode,modrm))+
             (immediate?std::format("_{:02X}",immediate->imm.value.u):"");
-        native_helpers[helper]=helper+" PROC\n    db 00Fh,"+std::format("0{:02X}h",ins.opcode)+
-            (empty?"":std::format(",0{:02X}h",modrm))+(immediate?std::format(",0{:02X}h",immediate->imm.value.u):"")+"\n    ret\n"+helper+" ENDP\n";
+        NativeHelper encoded{{0x0F,std::uint8_t(ins.opcode)},{},{},pointer.empty()?0U:1U};
+        if (!empty) encoded.bytes.push_back(std::uint8_t(modrm));
+        if (immediate) encoded.bytes.push_back(std::uint8_t(immediate->imm.value.u));
+        native_helpers[helper]=std::move(encoded);
         native_declarations[helper]="extern \"C\" void "+helper+'('+(!pointer.empty() ? (register_write || (memory_operand && (memory_operand->actions & ZYDIS_OPERAND_ACTION_MASK_WRITE)) ? "void*" : "const void*") : "")+");\n";
         body << "    " << helper << '(' << pointer << ");\n";
         if(register_write) write(*register_operand,"mmx_word");
@@ -252,9 +253,8 @@ public:
         }
         const auto modrm = memory ? 0x02 : 0xc0 + src.reg.value - ZYDIS_REGISTER_MM0;
         const auto helper = std::format("xbox_cvtpi2ps_{:02X}", modrm);
-        native_helpers[helper] = helper + " PROC\n    movups xmm0,xmmword ptr [rcx]\n" +
-            std::format("    db 00Fh,02Ah,0{:02X}h\n", modrm) +
-            "    movups xmmword ptr [rcx],xmm0\n    ret\n" + helper + " ENDP\n";
+        native_helpers[helper] = {{0x0F, 0x2A, std::uint8_t(modrm)}, {"movups xmm0,xmmword ptr [rcx]"},
+                                  {"movups xmmword ptr [rcx],xmm0"}, memory ? 2U : 1U};
         native_declarations[helper] = "extern \"C\" void " + helper + (memory ? "(void*,const void*);\n" : "(void*);\n");
         body << "    " << helper << "(cpu.floating.xmm[" << xmm_register(dst.reg.value) << "].data()";
         if (memory) body << ",memory.read_access(" << address(src) << ",8)";
@@ -276,13 +276,11 @@ public:
         if (environment && ins.operand_width!=32) throw std::runtime_error("Only 32-bit x87 environments are supported");
         const unsigned modrm=memory ? (ins.raw.modrm.reg<<3)|1 : (3U<<6)|(ins.raw.modrm.reg<<3)|ins.raw.modrm.rm;
         const auto helper=waiting?std::string("xbox_x87_9B"):std::format("xbox_x87_{:02X}{:02X}",ins.opcode,modrm);
-        std::string assembly=helper+" PROC\n    db "+std::format("0{:02X}h",ins.opcode);
-        if (!waiting) assembly+=std::format(",0{:02X}h",modrm);
-        assembly+='\n';
-        if (compare_flags) assembly+="    pushfq\n    pop rax\n";
-        if (status) assembly+="    movzx eax,ax\n";
-        assembly+="    ret\n"+helper+" ENDP\n";
-        native_helpers[helper]=assembly;
+        NativeHelper encoded{{std::uint8_t(ins.opcode)},{},{},memory?1U:0U};
+        if (!waiting) encoded.bytes.push_back(std::uint8_t(modrm));
+        if (compare_flags) encoded.after = {"pushfq", "pop rax"};
+        if (status) encoded.after.push_back("movzx eax,ax");
+        native_helpers[helper]=std::move(encoded);
         native_declarations[helper]="extern \"C\" "+std::string(status||compare_flags?"std::uint32_t ":"void ")+helper+'('+(memory ? (memory->actions & ZYDIS_OPERAND_ACTION_MASK_WRITE ? "void*" : "const void*") : "")+");\n";
         const bool control=waiting || mnemonic=="fnstsw" || mnemonic=="fnstcw" || mnemonic=="fldcw" ||
             mnemonic=="fnsave" || mnemonic=="frstor" || mnemonic=="fnstenv" || mnemonic=="fldenv" ||
@@ -1116,6 +1114,29 @@ LoweredFunction lower(const Function& function) {
     result.floating=emitter.floating;
     result.native_helpers=std::move(emitter.native_helpers);
     return result;
+}
+
+std::string masm_helper(const std::string& name, const NativeHelper& helper) {
+    std::string text = name + " PROC\n";
+    for (const auto& line : helper.before) text += "    " + line + "\n";
+    text += "    db ";
+    for (std::size_t i = 0; i < helper.bytes.size(); ++i) text += std::format("{}0{:02X}h", i ? "," : "", helper.bytes[i]);
+    text += "\n";
+    for (const auto& line : helper.after) text += "    " + line + "\n";
+    return text + "    ret\n" + name + " ENDP\n";
+}
+
+std::string gas_helper(const std::string& name, const NativeHelper& helper) {
+    constexpr const char* system_v[] = {"rdi", "rsi"};
+    constexpr const char* windows[] = {"rcx", "rdx"};
+    std::string text = std::format(".globl {0}\n.type {0},@function\n{0}:\n", name);
+    for (unsigned i = 0; i < helper.pointers; ++i) text += std::format("    mov {},{}\n", windows[i], system_v[i]);
+    for (const auto& line : helper.before) text += "    " + line + "\n";
+    text += "    .byte ";
+    for (std::size_t i = 0; i < helper.bytes.size(); ++i) text += std::format("{}0x{:02X}", i ? "," : "", helper.bytes[i]);
+    text += "\n";
+    for (const auto& line : helper.after) text += "    " + line + "\n";
+    return text + std::format("    ret\n.size {0}, .-{0}\n", name);
 }
 
 }

@@ -10,11 +10,21 @@
 #include <array>
 #include <cstdlib>
 #include <format>
+#include <mutex>
 #include <utility>
+#ifdef _WIN32
 #include <Windows.h>
 #include <commdlg.h>
+#endif
 
 namespace xbox_native {
+// The result of the asynchronous Linux file picker. SDL calls back from its own
+// dialog machinery, so the player thread polls this instead of waiting.
+struct SettingsMenu::FileDialog {
+    std::mutex mutex;
+    bool done{}, disc{};
+    std::string path, error;
+};
 namespace {
 // A binding waits this long for input. Axes bind past half travel.
 constexpr std::uint64_t capture_time = 5'000'000'000;
@@ -34,7 +44,8 @@ constexpr ImVec4 title_gold{1,.82f,.3f,1};
 std::string elide_path(const std::string& text, std::size_t root, float width) {
     const auto fits = [&](const std::string& s) { return ImGui::CalcTextSize(s.c_str()).x <= width; };
     if (fits(text)) return text;
-    for (auto at = text.find('\\', root); at != text.npos; at = text.find('\\', at + 1))
+    constexpr char separator = static_cast<char>(std::filesystem::path::preferred_separator);
+    for (auto at = text.find(separator, root); at != text.npos; at = text.find(separator, at + 1))
         if (auto shown = text.substr(0, root) + "..." + text.substr(at); fits(shown)) return shown;
     for (std::size_t at = 0; at < text.size(); ++at)
         if ((static_cast<unsigned char>(text[at]) & 0xC0) != 0x80 && fits("..." + text.substr(at))) return "..." + text.substr(at);
@@ -100,7 +111,12 @@ SettingsMenu::SettingsMenu(SDL_Window* window, Renderer& renderer, PlayerSetting
     auto& io = ImGui::GetIO();
     io.IniFilename = nullptr;
     io.ConfigFlags |= ImGuiConfigFlags_NavEnableKeyboard | ImGuiConfigFlags_NavEnableGamepad;
-    if (!ImGui_ImplSDL3_InitForD3D(window)) {
+#ifdef _WIN32
+    const bool platform_ready = ImGui_ImplSDL3_InitForD3D(window);
+#else
+    const bool platform_ready = ImGui_ImplSDL3_InitForVulkan(window); // Direct3D 11 runs on DXVK over Vulkan.
+#endif
+    if (!platform_ready) {
         ImGui::DestroyContext();
         throw std::runtime_error("Could not initialize the settings window");
     }
@@ -109,12 +125,21 @@ SettingsMenu::SettingsMenu(SDL_Window* window, Renderer& renderer, PlayerSetting
         ImGui::DestroyContext();
         throw std::runtime_error("Could not initialize settings graphics");
     }
+#ifdef _WIN32
     wchar_t windows[MAX_PATH];
     const auto length = GetWindowsDirectoryW(windows, MAX_PATH);
     if (length && length < MAX_PATH) {
         const auto font = std::filesystem::path(windows) / "Fonts/segoeui.ttf";
         if (std::filesystem::is_regular_file(font)) io.Fonts->AddFontFromFileTTF(path_text(font).c_str(), 16);
     }
+#else
+    // The first common sans-serif face installed, else ImGui's built-in font.
+    for (const char* font : {"/usr/share/fonts/noto/NotoSans-Regular.ttf", "/usr/share/fonts/truetype/noto/NotoSans-Regular.ttf",
+                             "/usr/share/fonts/TTF/NotoSans-Regular.ttf", "/usr/share/fonts/TTF/DejaVuSans.ttf",
+                             "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf", "/usr/share/fonts/dejavu/DejaVuSans.ttf"}) {
+        if (std::filesystem::is_regular_file(font)) { io.Fonts->AddFontFromFileTTF(font, 16); break; }
+    }
+#endif
     auto& style = ImGui::GetStyle();
     style.FontSizeBase = 16;
     style.ItemSpacing = {9, 7};
@@ -140,6 +165,7 @@ SettingsMenu::~SettingsMenu() {
 }
 void SettingsMenu::event(const SDL_Event& event) { ImGui_ImplSDL3_ProcessEvent(&event); }
 
+#ifdef _WIN32
 bool SettingsMenu::browse(std::filesystem::path& selected, bool disc) {
     std::array<wchar_t, 32768> path{};
     OPENFILENAMEW dialog{};
@@ -157,6 +183,47 @@ bool SettingsMenu::browse(std::filesystem::path& selected, bool disc) {
     message.clear();
     return true;
 }
+#else
+// Opens SDL's file dialog (a desktop portal or the platform picker). The choice
+// arrives later through poll_dialog.
+bool SettingsMenu::browse(std::filesystem::path& selected, bool disc) {
+    if (dialog_) return false;
+    static constexpr SDL_DialogFileFilter executable_filters[]{{"Xbox executable", "xbe"}, {"All files", "*"}};
+    static constexpr SDL_DialogFileFilter disc_filters[]{{"Xbox disc images", "iso;xiso"}, {"All files", "*"}};
+    auto pending = std::make_unique<std::shared_ptr<FileDialog>>(std::make_shared<FileDialog>());
+    (*pending)->disc = disc;
+    dialog_ = *pending;
+    const auto start = selected.empty() ? std::string() : path_text(selected.parent_path());
+    SDL_ShowOpenFileDialog([](void* data, const char* const* files, int) {
+        const std::unique_ptr<std::shared_ptr<FileDialog>> owner(static_cast<std::shared_ptr<FileDialog>*>(data));
+        auto& result = **owner;
+        std::lock_guard lock(result.mutex);
+        if (!files) result.error = SDL_GetError();
+        else if (*files) result.path = *files;
+        result.done = true;
+    }, pending.release(), window_, disc ? disc_filters : executable_filters, 2, start.empty() ? nullptr : start.c_str(), false);
+    return false;
+}
+// Applies a finished file dialog's choice. Returns true when a path changed.
+bool SettingsMenu::poll_dialog() {
+    if (!dialog_) return false;
+    std::string path, failure;
+    bool disc;
+    {
+        std::lock_guard lock(dialog_->mutex);
+        if (!dialog_->done) return false;
+        disc = dialog_->disc;
+        path = std::move(dialog_->path);
+        failure = std::move(dialog_->error);
+    }
+    dialog_.reset();
+    if (!failure.empty()) message = failure;
+    if (path.empty()) return false;
+    (disc ? settings_.disc : settings_.xbe) = std::filesystem::path(std::u8string(path.begin(), path.end()));
+    message.clear();
+    return true;
+}
+#endif
 
 void SettingsMenu::notify(Notice, std::string title, std::string detail) {
     notice_ = detail.empty() ? std::move(title) : title + ": " + detail;
@@ -287,6 +354,9 @@ bool SettingsMenu::controls_page() {
 bool SettingsMenu::media_page(bool playing) {
     auto& s = settings_;
     bool changed = false;
+#ifndef _WIN32
+    if (poll_dialog()) { media_ = Media::unchecked; changed = true; }
+#endif
     ImGui::PushStyleColor(ImGuiCol_Text, ImGui::GetStyleColorVec4(ImGuiCol_TextDisabled));
     ImGui::TextWrapped("%s", playing ? "These files are in use. Choose different files before starting the game."
                                      : "Choose your Xbox disc image and its default.xbe, then validate them.");

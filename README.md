@@ -8,9 +8,9 @@
   <em>From the creator of the <a href="https://github.com/timftw21/burnout2-recompilation">Burnout 2</a> and <a href="https://github.com/timftw21/smbd-recompilation">Super Monkey Ball Deluxe</a> recompilations.</em>
 </p>
 
-An unofficial native version of the original Xbox game for Windows x64, built around accurate gameplay, original presentation, and enhancements. This fan project is independent of THQ and Warner Bros. You must provide your own Xbox game disc image. Original game files are not distributed here.
+An unofficial native version of the original Xbox game for Windows x64 and Linux x86-64 (including the Steam Deck), built around accurate gameplay, original presentation, and enhancements. This fan project is independent of THQ and Warner Bros. You must provide your own Xbox game disc image. Original game files are not distributed here.
 
-**0.4.0 is a development release.** Bugs, slowdowns, and stops in untested parts of the game are still possible. Linux and macOS remain planned targets.
+**0.5.0 is a development release.** Bugs, slowdowns, and stops in untested parts of the game are still possible. The Linux AppImage has run only under a software Vulkan driver so far, not yet on Steam Deck hardware or other GPUs. macOS remains a planned target.
 
 ## AI disclosure
 
@@ -26,12 +26,12 @@ AI coding assistants, including Anthropic Claude, have assisted with development
 
 ## Current status
 
-### Changes in 0.4.0
+### Changes in 0.5.0
 
-- Floor fog and floating green skulls rotate at their original speeds across frame rates. Candle flames and halos follow the original flicker timing, verified at 30, 60, 144 and 360 Hz.
-- Sparkles and candle flames remain visible near the edges of 16:9 and 21:9 views. Both particle drawing routines now use the width of the scene camera.
-- Setup can recover its own interrupted installations and reinstall into a folder containing saved preferences.
-- Corrected Xbox memory protections, file reads, storage reporting, texture borders and rendering when the pipeline cache fills. Strict generation now reports unresolved indirect transfers. See the [audit and verification results](knowledge/source-correctness-audit-2026-11-29.md).
+- Linux x86-64 and Steam Deck support as an AppImage. The game runs natively, with Direct3D 11 on DXVK Native over Vulkan; Wine and Proton are not used. Its checks, boot frame and menu match the Windows build.
+- On its first start on SteamOS the game chooses fullscreen 16:9 with the display's own refresh rate and V-sync, and in Game Mode it starts straight into the game. Import your disc once with `--import-disc`, or place the image in the data folder's `local` folder.
+- Press **Back** and **Start** together to open the settings window from any controller. Steam Input keeps the Guide button for itself.
+- Updated SDL 3.4.22, Dear ImGui 1.93.1 and the DSP56300 audio emulator. Setup and the Linux disc import share the same disc verification and extraction.
 
 Changes in earlier releases are in the [release notes](https://github.com/timftw21/scoobymm-recompilation/releases).
 
@@ -59,7 +59,7 @@ Changes in earlier releases are in the [release notes](https://github.com/timftw
 - Testing every episode, Tome of Doom capture, minigame, cutscene, and language mode.
 - Wider visual, audio, and gameplay comparisons against the original Xbox release.
 - Sustained 360 Hz performance. Selecting a refresh rate does not guarantee the hardware can reach it.
-- Linux and macOS ports.
+- Testing the Linux build on real graphics hardware and the Steam Deck, and the macOS port.
 
 ## Getting started
 
@@ -67,7 +67,7 @@ Changes in earlier releases are in the [release notes](https://github.com/timftw
 
 You need a Direct3D 11-capable graphics card and an XISO image of the **Xbox release of Scooby-Doo! Mystery Mayhem (USA, Europe) (En,Fr,De)**. A full raw-disc dump must first be converted to XISO, for example with extract-xiso. The executable is checked against [the supported-target registry](knowledge/supported_target.json).
 
-**[Download the 0.4.0 Windows installer](https://github.com/timftw21/scoobymm-recompilation/releases/download/v0.4.0/scoobymm-0.4.0-windows-x64-setup.exe)** · [Release notes and SHA-256 checksum](https://github.com/timftw21/scoobymm-recompilation/releases/tag/v0.4.0)
+**[Download the 0.5.0 Windows installer](https://github.com/timftw21/scoobymm-recompilation/releases/download/v0.5.0/scoobymm-0.5.0-windows-x64-setup.exe)** · [Release notes and SHA-256 checksum](https://github.com/timftw21/scoobymm-recompilation/releases/tag/v0.5.0)
 
 1. Run the installer and select your Xbox XISO image.
 2. Choose an installation folder. You can keep a copy of the image with the game and create a desktop shortcut.
@@ -75,6 +75,20 @@ You need a Direct3D 11-capable graphics card and an XISO image of the **Xbox rel
 4. Choose **Play game**, or launch it later from the Start menu or desktop shortcut.
 
 The installer supplies the compiled game and runtime libraries. It checks your image and prepares the game files automatically. If you leave the image in its original location, keep it available while playing. The default installation is in `%LOCALAPPDATA%\Programs\Scooby-Doo! Mystery Mayhem`.
+
+### Linux x86-64 and Steam Deck
+
+**[Download the 0.5.0 Linux AppImage](https://github.com/timftw21/scoobymm-recompilation/releases/download/v0.5.0/scoobymm-0.5.0-linux-x86_64.AppImage)** · [Release notes and SHA-256 checksum](https://github.com/timftw21/scoobymm-recompilation/releases/tag/v0.5.0)
+
+The AppImage runs the game natively on DXVK Native over Vulkan; Wine and Proton are not used. You need a Vulkan driver (Mesa RADV or ANV, or NVIDIA), glibc 2.38 or newer, OpenSSL 3, and an X11 or Wayland session, which SteamOS 3.6 and later provide. SDL3 and DXVK Native are inside the AppImage. The game needs an XISO image of the same supported release as on Windows.
+
+1. Make the AppImage executable: `chmod +x scoobymm-0.5.0-linux-x86_64.AppImage`.
+2. Import your disc once: `./scoobymm-0.5.0-linux-x86_64.AppImage --import-disc /path/to/disc.xiso`. This checks the image against [the supported-target registry](knowledge/supported_target.json), extracts the verified `default.xbe` into the data folder and records both in `settings.cfg`. Add `--copy-disc` to keep a copy of the image (about 3.6 GB) in the data folder, so the original can move. Instead of importing, you can put the `.iso` or `.xiso` file in the `local` folder of the data folder: the next start imports it.
+3. Start the AppImage.
+
+The data folder is `${XDG_DATA_HOME:-$HOME/.local/share}/scoobymm-recompilation`, or the folder `SCOOBYMM_DATA_DIR` names. It holds `settings.cfg`, saves, `storage.key`, `hud-cache`, logs, captures and the `local` folder with the game files. **Back it up, including `storage.key`.** The AppImage itself is never written to.
+
+**Steam Deck:** in Desktop Mode, import your disc as above (in Konsole), then in Steam choose **Add a Non-Steam Game**, browse to the AppImage and add it. Do not choose a compatibility tool, because the game is a native Linux program. In Game Mode it then starts straight into the game, without a mouse or file picker. On its first start on SteamOS (when no `settings.cfg` exists yet) the game saves settings for the 1280 × 800 panel: fullscreen, 16:9 (the closest shape to the panel's 16:10, with the smallest bars), and the display's own refresh rate with V-sync. Steam Input keeps the Guide button for itself, so press **Back** and **Start** together to open the settings window.
 
 ### Building from source
 
@@ -99,6 +113,17 @@ cmake --build build/xbe-release --target scoobymm
 
 Replace the example disc path with your own. Generation verifies the executable. The development build uses `--allow-partial` because 314 indirect transfers still have only a global destination check. Omit that flag and use a fresh output directory for strict verification. Strict mode writes the site addresses and bytes to `batch.json` and returns exit code 3 while a transfer lacks individual target evidence. Python is not required. In **Game Files**, select your disc image and `data/local/default.xbe`, validate the files, then choose **Play**. `tools\Package.ps1` builds the Windows installer from `build/xbe-release`.
 
+### Building on Linux x86-64
+
+The Linux build needs Clang and LLD (version 19 was used), CMake 3.24 or newer, Ninja, Perl with its core `JSON::PP` module, `glslang`, `patch`, `flex`, `bison`, `make`, `curl`, `tar`, `xz`, and Rust 1.99 or newer (from rustup) for the audio processor. CMake downloads SDL3, DXVK Native, Dear ImGui and the HLSL compiler (vkd3d-shader) at pinned checksums and builds them, so neither Python nor Wine is needed. It uses the same `data/local/default.xbe` and `data/local/analysis` as the Windows build. The repository's scripts do not have the executable bit, so run them with `bash`:
+
+```sh
+bash Build.sh --disc 'DISC.xiso.iso'
+bash tools/Package.sh --skip-build
+```
+
+`Build.sh` generates the native code (again only when the generator, executable, maps or disc change) and builds `build/linux/scoobymm`; `--local DIR` names another folder with `default.xbe` and `analysis/`. `SCOOBYMM_BUILD_WORKERS` (1 to 3) and `SCOOBYMM_BUILD_DIRECTORY` override the worker count and build folder. `tools/Package.sh` writes `build/release/scoobymm-0.5.0-linux-x86_64.AppImage` and its `.sha256`; without `--skip-build` it runs `Build.sh` first and passes `--local` and `--disc` on. It also needs `mksquashfs` with zstd (squashfs-tools), binutils, and `curl`, which fetches the pinned AppImage runtime and checks its SHA-256. The unstripped `scoobymm` stays in the build folder for debugging. `tools/Benchmark.sh` is the Linux counterpart of `tools\Benchmark.ps1`.
+
 ## Game settings
 
 Display, enhancement, and audio settings are in **Recomp Options** on the game's title and pause menus:
@@ -107,7 +132,7 @@ Display, enhancement, and audio settings are in **Recomp Options** on the game's
 - **Enhancements:** 1×–6× internal resolution, supported MSAA levels, FXAA, and anisotropic filtering up to 16×. **Upscaled HUD** sharpens HUD, menu and title artwork with the Real-ESRGAN AI upscaler on your GPU at 2× internal resolution and above. New artwork is filtered as soon as it appears. The game blends in a light AI refinement while preserving the original transparency, and reuses finished artwork from the disk cache. **Skip intro movies** starts the next session at the title screen. The defaults reproduce the original Xbox game.
 - **Audio:** Master volume, mute, and mute when the window loses focus.
 
-Press **Esc** or the controller **Guide** button to open or close the recompilation's settings window. Preferences save automatically.
+Press **Esc**, the controller **Guide** button, or **Back** and **Start** together to open or close the recompilation's settings window. Preferences save automatically.
 
 - **Game Files:** Select and validate the XISO and executable.
 - **General:** Set a custom frame-rate limit up to 1000 Hz, and toggle the frame-rate display.
@@ -136,13 +161,13 @@ Connected gamepads map directly to the Xbox controller by default. The **Black**
 | Capture a frame | F8 |
 | Start / save performance recording | F9 |
 
-Game input is held neutral while settings are open. **F8**, **F9**, **Esc**, and **Guide** are reserved. To quit, choose **Exit game** in settings. The mouse pointer hides after three seconds without mouse activity during play.
+Game input is held neutral while settings are open. **F8**, **F9**, **Esc**, and **Guide** are reserved, and so is the **Back** and **Start** chord. To quit, choose **Exit game** in settings. The mouse pointer hides after three seconds without mouse activity during play.
 
 ## Saves and updates
 
-Game saves, preferences, and the local storage identity are in `data/user` inside your installation or source folder. **Back up that entire folder, including `storage.key`.** `data/user/hud-cache` keeps up to 512 MB of Upscaled HUD artwork so it is sharp from the first frame in later sessions. You can delete it at any time, and uninstalling removes it.
+Game saves, preferences, and the local storage identity are in `data/user` inside your installation or source folder. The Linux AppImage keeps them in its data folder instead (see above). **Back up that entire folder, including `storage.key`.** `data/user/hud-cache` keeps up to 512 MB of Upscaled HUD artwork so it is sharp from the first frame in later sessions. You can delete it at any time, and uninstalling removes it.
 
-For installed builds, close the game and run the newer installer using the same installation folder. Updates preserve saves and preferences. Uninstall through Windows **Installed apps**. Saved games, preferences, session reports, and your original disc image are kept. An image copied into the installation folder is removed during uninstall.
+For installed builds, close the game and run the newer installer using the same installation folder. Updates preserve saves and preferences. To update the Linux AppImage, replace it with the newer file; its data folder keeps your saves, preferences and game files. Uninstall through Windows **Installed apps**. Saved games, preferences, session reports, and your original disc image are kept. An image copied into the installation folder is removed during uninstall.
 
 ## Development and credits
 
@@ -154,7 +179,7 @@ Game code is translated ahead of time into native C++23. Xbox services use nativ
 - Dear ImGui: settings and diagnostic controls.
 - DSP56300 emulator from the xemu project: the Xbox audio effects processor.
 - Zydis and Ghidra: offline instruction analysis and generation.
-- Direct3D 11 / HLSL: rendering on Windows.
+- Direct3D 11 / HLSL: rendering on Windows, and on Linux through DXVK Native over Vulkan with vkd3d-shader compiling the HLSL ahead of time.
 - XboxDev, xemu, and Cxbx-Reloaded: documented system and graphics behavior used as research references.
 
 See [DESIGN.txt](DESIGN.txt), the [research notes](knowledge/), and [THIRD_PARTY_NOTICES.txt](THIRD_PARTY_NOTICES.txt) for requirements, evidence, and dependency notices. Disc images, extracted game assets, generated game sources, saves, and local diagnostics are intentionally excluded from this repository.

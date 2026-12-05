@@ -77,6 +77,12 @@ struct PlayerSettings {
     InputBindings bindings;
 
     bool widescreen() const { return aspect != AspectRatio::standard; }
+    // What suits the Steam Deck's 1280 x 800 panel: borderless fullscreen, 16:9
+    // (the closest shape to the panel's 16:10, so the smallest bars; 4:3 would
+    // waste a sixth of it and 21:9 a third), and no software frame cap, so the
+    // display's own refresh paces presentation (VSync stays on). The original
+    // 30 Hz game rules are unaffected.
+    void use_steam_deck_defaults() { fullscreen = true; aspect = AspectRatio::wide; refresh_rate = 0; }
     void load(const std::filesystem::path&);
     void save(const std::filesystem::path&) const;
     void validate_media() const;

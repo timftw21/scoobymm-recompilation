@@ -47,10 +47,22 @@ struct LoweringIssue {
     std::string bytes, instruction, reason;
 };
 
+// A routine that runs encoded x87, MMX or SSE instructions the host compiler
+// cannot express. Its pointer arguments arrive in rcx and rdx under the Windows
+// x64 convention and in rdi and rsi under System V.
+struct NativeHelper {
+    std::vector<std::uint8_t> bytes;
+    std::vector<std::string> before, after; // Intel-syntax instructions around the encoded bytes.
+    unsigned pointers{};
+    bool operator==(const NativeHelper&) const = default;
+};
+std::string masm_helper(const std::string& name, const NativeHelper&);
+std::string gas_helper(const std::string& name, const NativeHelper&);
+
 struct LoweredFunction {
     std::string source;
     std::vector<LoweringIssue> issues;
-    std::map<std::string, std::string> native_helpers;
+    std::map<std::string, NativeHelper> native_helpers;
     bool floating{};
 };
 

@@ -1,9 +1,14 @@
 #include "shaders.h"
+#include "host.h"
 #include "upscaler_model.h"
+#ifdef _WIN32
 #include <Windows.h>
-#include <bcrypt.h>
 #include <d3dcompiler.h>
 #include <wrl/client.h>
+#else
+#include "embedded.h"
+#include <vkd3d_shader.h>
+#endif
 #include <algorithm>
 #include <cstring>
 #include <format>
@@ -21,12 +26,7 @@ std::filesystem::path cache_file(std::string_view source, const char* profile, b
     key += profile;
     key += '\n';
     key += source;
-    std::array<std::byte, 32> digest{};
-    if (BCryptHash(BCRYPT_SHA256_ALG_HANDLE, nullptr, 0, reinterpret_cast<PUCHAR>(key.data()),
-                   static_cast<ULONG>(key.size()), reinterpret_cast<PUCHAR>(digest.data()), digest.size()) < 0) {
-        throw std::runtime_error("Could not identify shader source for the bytecode cache");
-    }
-    return cache_directory / (hex_bytes(digest) + ".dxbc");
+    return cache_directory / (sha256(std::as_bytes(std::span(key))) + ".dxbc");
 }
 }
 
@@ -36,7 +36,6 @@ void use_shader_cache(std::filesystem::path directory) {
 }
 
 ShaderBinary shader_binary(ShaderKind kind, const VertexProgram* program) {
-    using Microsoft::WRL::ComPtr;
     const bool translated = kind == ShaderKind::vertex || kind == ShaderKind::launch;
     if (program && !translated) throw std::runtime_error("Invalid shader program");
     const auto normalized = program ? normalize_vertex_program(*program) : VertexProgram{};
@@ -55,7 +54,8 @@ ShaderBinary shader_binary(ShaderKind kind, const VertexProgram* program) {
         if (u32(data, 0) != 0x43425844U || u32(data, 24) != data.size()) throw std::runtime_error("Invalid cached DXBC header");
         return {cache.emplace(key, std::move(data)).first->second, false};
     }
-    ComPtr<ID3DBlob> code, errors;
+#ifdef _WIN32
+    Microsoft::WRL::ComPtr<ID3DBlob> code, errors;
     const auto result = D3DCompile(source.data(), source.size(), "Xbox native shader", nullptr, nullptr, "main",
         shader_profile(kind), gui ? 0 : D3DCOMPILE_ENABLE_STRICTNESS | D3DCOMPILE_OPTIMIZATION_LEVEL3, 0, &code, &errors);
     if (FAILED(result)) {
@@ -63,11 +63,40 @@ ShaderBinary shader_binary(ShaderKind kind, const VertexProgram* program) {
             errors ? static_cast<const char*>(errors->GetBufferPointer()) : "D3DCompile failed"));
     }
     const auto size = code->GetBufferSize();
-    if (size > max_blob) throw std::runtime_error("Compiled shader exceeds bytecode limit");
     const auto* begin = static_cast<const std::byte*>(code->GetBufferPointer());
+#else
+    // The same HLSL, through vkd3d-shader into Shader Model 4 and 5 bytecode.
+    vkd3d_shader_hlsl_source_info hlsl{};
+    hlsl.type = VKD3D_SHADER_STRUCTURE_TYPE_HLSL_SOURCE_INFO;
+    hlsl.entry_point = "main";
+    hlsl.profile = shader_profile(kind);
+    const vkd3d_shader_compile_option options[]{{VKD3D_SHADER_COMPILE_OPTION_STRIP_DEBUG, 1}};
+    vkd3d_shader_compile_info info{};
+    info.type = VKD3D_SHADER_STRUCTURE_TYPE_COMPILE_INFO;
+    info.next = &hlsl;
+    info.source = {source.data(), source.size()};
+    info.source_type = VKD3D_SHADER_SOURCE_HLSL;
+    info.target_type = VKD3D_SHADER_TARGET_DXBC_TPF;
+    info.options = options;
+    info.option_count = 1;
+    info.log_level = VKD3D_SHADER_LOG_WARNING;
+    info.source_name = "Xbox native shader";
+    struct Output {
+        vkd3d_shader_code code{};
+        char* messages = nullptr;
+        ~Output() { vkd3d_shader_free_shader_code(&code); vkd3d_shader_free_messages(messages); }
+    } output;
+    if (vkd3d_shader_compile(&info, &output.code, &output.messages) < 0) {
+        throw std::runtime_error(std::format("Shader {} compilation failed: {}", unsigned(kind),
+            output.messages ? output.messages : "vkd3d-shader failed"));
+    }
+    const auto size = output.code.size;
+    const auto* begin = static_cast<const std::byte*>(output.code.code);
+#endif
+    if (size > max_blob) throw std::runtime_error("Compiled shader exceeds bytecode limit");
     if (!path.empty()) {
         auto temporary = path;
-        temporary += std::format(".{}.tmp", GetCurrentProcessId());
+        temporary += std::format(".{}.tmp", host::process_id());
         write_text(temporary, {reinterpret_cast<const char*>(begin), size});
         std::error_code error;
         std::filesystem::rename(temporary, path, error);
@@ -99,7 +128,7 @@ void bake_shaders(const std::filesystem::path& output, std::span<const VertexPro
         append(code);
     }
     auto temporary = output;
-    temporary += std::format(".{}.tmp",GetCurrentProcessId());
+    temporary += std::format(".{}.tmp",host::process_id());
     try {
         write_text(temporary,{reinterpret_cast<const char*>(bank.data()),bank.size()});
         std::filesystem::rename(temporary,output);
@@ -120,4 +149,14 @@ Bytes upscaler_checkpoint() {
     }();
     return bytes;
 }
+#ifndef _WIN32
+// The icon the game links in; the tool's window and renderer read it from the source tree.
+Bytes application_icon() {
+    static const auto bytes = [] {
+        File file(SCOOBYMM_ICON);
+        return file.read(0, static_cast<std::size_t>(file.size()));
+    }();
+    return bytes;
+}
+#endif
 }

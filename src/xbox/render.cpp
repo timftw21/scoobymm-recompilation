@@ -3,12 +3,17 @@
 #include "movie_filter.h"
 #include "shaders.h"
 #include "upscaler_model.h"
-#include <Windows.h>
+#include <SDL3/SDL.h>
 #include <d3d11.h>
 #include <d3d11sdklayers.h>
 #include <dxgi1_5.h>
+#ifdef _WIN32
+#include <Windows.h>
 #include <wincodec.h>
-#include <wrl/client.h>
+#else
+#include "embedded.h"
+#endif
+#include "com_ptr.h"
 #include <algorithm>
 #include <bit>
 #include <chrono>
@@ -34,6 +39,29 @@ Float4 color(std::uint32_t argb) {
     return {float((argb >> 16) & 255) / 255, float((argb >> 8) & 255) / 255,
             float(argb & 255) / 255, float(argb >> 24) / 255};
 }
+// DXGI reports adapter names as UTF-16 on Windows and as wchar_t (UTF-32) in DXVK.
+std::string adapter_name(const WCHAR* text) {
+    std::string result;
+    for (; *text; ++text) {
+        auto code = static_cast<std::uint32_t>(*text);
+        if (sizeof(WCHAR) == 2 && code >= 0xD800 && code < 0xDC00 && text[1] >= 0xDC00 && text[1] < 0xE000)
+            code = 0x10000 + ((code - 0xD800) << 10) + (static_cast<std::uint32_t>(*++text) - 0xDC00);
+        if (code < 0x80) result += static_cast<char>(code);
+        else if (code < 0x800) { result += static_cast<char>(0xC0 | code >> 6); result += static_cast<char>(0x80 | (code & 0x3F)); }
+        else if (code < 0x10000) {
+            result += static_cast<char>(0xE0 | code >> 12);
+            result += static_cast<char>(0x80 | ((code >> 6) & 0x3F));
+            result += static_cast<char>(0x80 | (code & 0x3F));
+        } else {
+            result += static_cast<char>(0xF0 | code >> 18);
+            result += static_cast<char>(0x80 | ((code >> 12) & 0x3F));
+            result += static_cast<char>(0x80 | ((code >> 6) & 0x3F));
+            result += static_cast<char>(0x80 | (code & 0x3F));
+        }
+    }
+    return result;
+}
+#ifdef _WIN32
 struct ComScope {
     HRESULT result = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
     ComScope() { if (result != RPC_E_CHANGED_MODE) checked(result, "COM initialization"); }
@@ -45,6 +73,7 @@ ComPtr<IWICImagingFactory> image_factory() {
                             IID_PPV_ARGS(&factory)), "WIC factory");
     return factory;
 }
+#endif
 void validate_fragment(const RenderState& state) {
     const auto count=state.combiner_control&255;
     if(count>8) throw std::runtime_error("Combiner stage count exceeds eight");
@@ -207,6 +236,24 @@ AttributeFormat attribute_format(std::uint32_t format) {
 void save_png(const Image& image, const std::filesystem::path& path) {
     extent(image.width, image.height);
     if (image.rgba.size() != std::size_t(image.width) * image.height * 4) throw std::runtime_error("Invalid RGBA image size");
+#ifndef _WIN32
+    // SDL's PNG writer, through memory, so the new-file check of write_text still applies.
+    struct Surface {
+        SDL_Surface* value;
+        ~Surface() { SDL_DestroySurface(value); }
+    } surface{SDL_CreateSurfaceFrom(int(image.width), int(image.height), SDL_PIXELFORMAT_RGBA32,
+                                    const_cast<std::byte*>(image.rgba.data()), int(image.width * 4))};
+    struct Stream {
+        SDL_IOStream* value = SDL_IOFromDynamicMem();
+        ~Stream() { if (value) SDL_CloseIO(value); }
+    } stream;
+    if (!surface.value || !stream.value || !SDL_SavePNG_IO(surface.value, stream.value, false)) throw std::runtime_error(std::format("PNG encoding failed: {}", SDL_GetError()));
+    const auto* bytes = static_cast<const char*>(SDL_GetPointerProperty(SDL_GetIOProperties(stream.value), SDL_PROP_IOSTREAM_DYNAMIC_MEMORY_POINTER, nullptr));
+    const auto size = SDL_GetIOSize(stream.value);
+    if (!bytes || size <= 0 || size > 128 * 1024 * 1024) throw std::runtime_error("Encoded PNG exceeds limit");
+    write_text(path, {bytes, static_cast<std::size_t>(size)});
+    return;
+#else
     ComScope scope;
     auto factory = image_factory();
     ComPtr<IStream> stream;
@@ -244,6 +291,7 @@ void save_png(const Image& image, const std::filesystem::path& path) {
     try { write_text(path, {bytes, static_cast<std::size_t>(info.cbSize.QuadPart)}); }
     catch (...) { GlobalUnlock(handle); throw; }
     GlobalUnlock(handle);
+#endif
 }
 struct Renderer::Impl {
     ComPtr<ID3D11Device> device;
@@ -302,7 +350,11 @@ struct Renderer::Impl {
     ComPtr<ID3D11Buffer> line_constants;
     std::array<std::uint32_t,2> line_surface{};
     bool geometry_bound=false;
+#ifdef _WIN32
     HWND window=nullptr;
+#else
+    SDL_Window* window=nullptr;
+#endif
     ComPtr<IDXGISwapChain1> swapchain;
     UINT swapchain_flags{};
     ComPtr<ID3D11RenderTargetView> window_view;
@@ -506,6 +558,12 @@ struct Renderer::Impl {
         const auto result=shader_binary(kind,program);stats.shader_compilations+=result.compiled;return result.bytes;
     }
     Impl(std::uint32_t w, std::uint32_t h, bool warp, bool debug) : width(w), height(h) {
+#ifndef _WIN32
+        // DXVK Native presents through the same SDL3 windows as the game.
+        if (warp) throw std::runtime_error("WARP is Windows-only; use a Vulkan software driver on Linux.");
+        if (debug) throw std::runtime_error("The D3D11 debug layer is Windows-only.");
+        SDL_setenv_unsafe("DXVK_WSI_DRIVER", "SDL3", 1);
+#endif
         extent(w, h);
         const D3D_FEATURE_LEVEL levels[] = {D3D_FEATURE_LEVEL_11_0};
         D3D_FEATURE_LEVEL level;
@@ -518,7 +576,7 @@ struct Renderer::Impl {
         checked(dxgi->GetAdapter(&gpu), "DXGI adapter");
         DXGI_ADAPTER_DESC description{};
         checked(gpu->GetDesc(&description), "Adapter description");
-        adapter = path_text(description.Description);
+        adapter = adapter_name(description.Description);
         if (debug) checked(device.As(&info), "D3D11 debug queue");
         const auto supported = [&](std::initializer_list<DXGI_FORMAT> formats) {
             UINT best = 1;
@@ -958,6 +1016,9 @@ ID3D11DeviceContext* Renderer::native_context() const {return impl_->context.Get
 ID3D11ShaderResourceView* Renderer::window_icon() {
     auto& r = *impl_;
     if (r.window_icon) return r.window_icon.Get();
+    D3D11_TEXTURE2D_DESC desc{};
+    std::vector<std::uint8_t> pixels;
+#ifdef _WIN32
     const auto icon = LoadIconW(GetModuleHandleW(nullptr), MAKEINTRESOURCEW(1));
     if (!icon) throw std::runtime_error("Cannot load the application icon");
     ComScope scope;
@@ -965,15 +1026,29 @@ ID3D11ShaderResourceView* Renderer::window_icon() {
     checked(image_factory()->CreateBitmapFromHICON(icon, &bitmap), "Application icon bitmap");
     ComPtr<IWICBitmapSource> rgba;
     checked(WICConvertBitmapSource(GUID_WICPixelFormat32bppRGBA, bitmap.Get(), &rgba), "Application icon conversion");
-    D3D11_TEXTURE2D_DESC desc{};
     checked(rgba->GetSize(&desc.Width, &desc.Height), "Application icon dimensions");
     extent(desc.Width, desc.Height);
+    pixels.resize(desc.Width * desc.Height * 4);
+    checked(rgba->CopyPixels(nullptr, desc.Width * 4, static_cast<UINT>(pixels.size()), pixels.data()), "Application icon pixels");
+#else
+    const auto png = application_icon();
+    auto* loaded = SDL_LoadPNG_IO(SDL_IOFromConstMem(png.data(), png.size()), true);
+    if (!loaded) throw std::runtime_error(std::format("Cannot load the application icon: {}", SDL_GetError()));
+    auto* converted = SDL_ConvertSurface(loaded, SDL_PIXELFORMAT_RGBA32);
+    SDL_DestroySurface(loaded);
+    if (!converted) throw std::runtime_error(std::format("Cannot convert the application icon: {}", SDL_GetError()));
+    desc.Width = UINT(converted->w);
+    desc.Height = UINT(converted->h);
+    pixels.resize(std::size_t(desc.Width) * desc.Height * 4);
+    for (UINT y = 0; y < desc.Height; ++y)
+        std::memcpy(pixels.data() + std::size_t(y) * desc.Width * 4, static_cast<const std::uint8_t*>(converted->pixels) + std::size_t(y) * converted->pitch, desc.Width * 4);
+    SDL_DestroySurface(converted);
+    extent(desc.Width, desc.Height);
+#endif
     desc.MipLevels = desc.ArraySize = desc.SampleDesc.Count = 1;
     desc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
     desc.Usage = D3D11_USAGE_IMMUTABLE;
     desc.BindFlags = D3D11_BIND_SHADER_RESOURCE;
-    std::vector<BYTE> pixels(desc.Width * desc.Height * 4);
-    checked(rgba->CopyPixels(nullptr, desc.Width * 4, static_cast<UINT>(pixels.size()), pixels.data()), "Application icon pixels");
     const D3D11_SUBRESOURCE_DATA data{pixels.data(), desc.Width * 4, 0};
     ComPtr<ID3D11Texture2D> texture;
     checked(r.device->CreateTexture2D(&desc, &data, &texture), "Application icon texture");
@@ -982,9 +1057,16 @@ ID3D11ShaderResourceView* Renderer::window_icon() {
 }
 void Renderer::attach_window(void* native_window) {
     auto& r=*impl_;
+#ifdef _WIN32
     if(r.window || !native_window || !IsWindow(static_cast<HWND>(native_window)))
         throw std::runtime_error("Attach one valid native window to the renderer");
     const auto window=static_cast<HWND>(native_window);
+#else
+    // DXVK Native takes the SDL window itself where Windows takes its HWND.
+    const auto window=static_cast<SDL_Window*>(native_window);
+    if(r.window || !window || !SDL_GetWindowID(window))
+        throw std::runtime_error("Attach one valid native window to the renderer");
+#endif
     ComPtr<IDXGIDevice> device;ComPtr<IDXGIAdapter> adapter;ComPtr<IDXGIFactory2> factory;
     checked(r.device.As(&device),"Presentation device");checked(device->GetAdapter(&adapter),"Presentation adapter");
     checked(adapter->GetParent(IID_PPV_ARGS(&factory)),"Presentation factory");
@@ -998,8 +1080,12 @@ void Renderer::attach_window(void* native_window) {
     description.SampleDesc.Count=1;description.BufferUsage=DXGI_USAGE_RENDER_TARGET_OUTPUT;
     description.BufferCount=2;description.SwapEffect=DXGI_SWAP_EFFECT_FLIP_DISCARD;description.Scaling=DXGI_SCALING_STRETCH;
     description.Flags=r.swapchain_flags;
+#ifdef _WIN32
     checked(factory->CreateSwapChainForHwnd(r.device.Get(),window,&description,nullptr,nullptr,&r.swapchain),"Window swapchain");
     checked(factory->MakeWindowAssociation(window,DXGI_MWA_NO_ALT_ENTER),"Window association");
+#else
+    checked(factory->CreateSwapChainForHwnd(r.device.Get(),reinterpret_cast<HWND>(window),&description,nullptr,nullptr,&r.swapchain),"Window swapchain");
+#endif
     const auto ps=r.shader(ShaderKind::display_pixel);
     checked(r.device->CreatePixelShader(ps.data(),ps.size(),nullptr,&r.display_ps),"Display pixel shader");
     const auto movie=r.shader(ShaderKind::movie_display);
@@ -1038,8 +1124,14 @@ void Renderer::display_gamma(std::span<const std::array<std::byte, 3>, 256> gamm
 bool Renderer::display(const VideoOverlay* video, float shape) {
     auto& r=*impl_;
     if(!r.window || !r.ended || r.recording) throw std::runtime_error("Display the completed main target on its attached window");
+#ifdef _WIN32
     RECT rectangle{};if(!GetClientRect(r.window,&rectangle)) throw std::runtime_error("Cannot read window dimensions");
     const auto width=static_cast<std::uint32_t>(rectangle.right),height=static_cast<std::uint32_t>(rectangle.bottom);
+#else
+    int pixel_width=0,pixel_height=0;
+    if(!SDL_GetWindowSizeInPixels(r.window,&pixel_width,&pixel_height)) throw std::runtime_error(SDL_GetError());
+    const auto width=static_cast<std::uint32_t>(pixel_width),height=static_cast<std::uint32_t>(pixel_height);
+#endif
     if(!width || !height) return false;
     extent(width,height);
     r.apply_enhancements();
@@ -1502,7 +1594,8 @@ const Renderer::Impl::Pipeline& Renderer::Impl::pipeline_for(const RenderState& 
         const auto min_type = min == 2 || min == 4 || min == 6 ? D3D11_FILTER_TYPE_LINEAR : D3D11_FILTER_TYPE_POINT;
         const auto mag_type = mag == 2 ? D3D11_FILTER_TYPE_LINEAR : D3D11_FILTER_TYPE_POINT;
         const auto mip_type = min >= 5 ? D3D11_FILTER_TYPE_LINEAR : D3D11_FILTER_TYPE_POINT;
-        sampler.Filter = D3D11_ENCODE_BASIC_FILTER(min_type,mag_type,mip_type,D3D11_FILTER_REDUCTION_TYPE_STANDARD);
+        constexpr auto standard_reduction = 0; // D3D11_FILTER_REDUCTION_TYPE_STANDARD, which DXVK's headers omit.
+        sampler.Filter = D3D11_ENCODE_BASIC_FILTER(min_type,mag_type,mip_type,standard_reduction);
         sampler.MipLODBias = (static_cast<int>((filter & 0x1FFF) ^ 0x1000) - 0x1000) / 256.0f;
         sampler.MinLOD = min > 2 ? ((control >> 18) & 0xFFF) / 256.0f : 0;
         sampler.MaxLOD = min > 2 ? std::max(sampler.MinLOD,((control >> 6) & 0xFFF) / 256.0f) : 0;

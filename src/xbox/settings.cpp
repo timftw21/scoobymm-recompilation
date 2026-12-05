@@ -1,5 +1,6 @@
 #include "settings.h"
 #include "disc.h"
+#include "host.h"
 #include "xbe.h"
 
 #include <SDL3/SDL_gamepad.h>
@@ -10,7 +11,7 @@
 #include <fstream>
 #include <optional>
 #include <stdexcept>
-#include <Windows.h>
+#include <system_error>
 
 namespace xbox_native {
 namespace {
@@ -126,7 +127,7 @@ void PlayerSettings::load(const std::filesystem::path& file) {
 void PlayerSettings::save(const std::filesystem::path& file) const {
     std::filesystem::create_directories(file.parent_path());
     auto pending = file;
-    pending += std::format(".{}.tmp", GetCurrentProcessId());
+    pending += std::format(".{}.tmp", host::process_id());
     try {
         std::ofstream out(pending, std::ios::binary);
         out.exceptions(std::ios::badbit | std::ios::failbit);
@@ -142,8 +143,8 @@ void PlayerSettings::save(const std::filesystem::path& file) const {
         for (std::size_t i = 0; i < control_count; ++i)
             out << "controller_" << control_names[i].key << '=' << pad_text(bindings.pad[i]) << '\n';
         out.close();
-        if (!MoveFileExW(pending.c_str(), file.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH))
-            throw std::system_error(GetLastError(), std::system_category(), "Saving settings.cfg");
+        try { host::replace_file(pending, file); }
+        catch (const std::system_error& error) { throw std::system_error(error.code(), "Saving settings.cfg"); }
     } catch (...) {
         std::error_code ignored;
         std::filesystem::remove(pending, ignored);

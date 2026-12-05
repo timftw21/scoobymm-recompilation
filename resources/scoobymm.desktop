@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=Scooby-Doo! Mystery Mayhem
+Comment=Unofficial native version of the original Xbox game
+Exec=scoobymm
+Icon=scoobymm
+Terminal=false
+Categories=Game;ActionGame;

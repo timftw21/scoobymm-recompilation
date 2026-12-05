@@ -1,14 +1,14 @@
 #include "shaders.h"
 #include "gui_shaders.h"
 #include <d3dcommon.h>
-#include <Windows.h>
+#include <atomic>
 #include <format>
 #include <stdexcept>
 
 namespace xbox_native {
 namespace {
 class ShaderBlob final : public ID3DBlob {
-    Bytes bytes_;LONG references_=1;
+    Bytes bytes_;std::atomic<ULONG> references_=1;
 public:
     explicit ShaderBlob(Bytes bytes):bytes_(bytes){}
     HRESULT STDMETHODCALLTYPE QueryInterface(REFIID iid,void** result) override {
@@ -17,9 +17,9 @@ public:
         if(iid!=__uuidof(IUnknown) && iid!=__uuidof(ID3DBlob)) return E_NOINTERFACE;
         *result=this;AddRef();return S_OK;
     }
-    ULONG STDMETHODCALLTYPE AddRef() override {return InterlockedIncrement(&references_);}
+    ULONG STDMETHODCALLTYPE AddRef() override {return references_.fetch_add(1,std::memory_order_relaxed)+1;}
     ULONG STDMETHODCALLTYPE Release() override {
-        const auto count=InterlockedDecrement(&references_);if(!count) delete this;return count;
+        const auto count=references_.fetch_sub(1,std::memory_order_acq_rel)-1;if(!count) delete this;return count;
     }
     void* STDMETHODCALLTYPE GetBufferPointer() override {return const_cast<std::byte*>(bytes_.data());}
     SIZE_T STDMETHODCALLTYPE GetBufferSize() override {return bytes_.size();}

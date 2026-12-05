@@ -2,8 +2,8 @@
 // the release payload it carries, verifies the player's own XISO, extracts the
 // verified default.xbe, and, copied as Uninstall.exe, removes only the files it
 // recorded. Saved games, preferences and session reports are always kept.
-#include "xbox/disc.h"
 #include "xbox/file.h"
+#include "xbox/game_files.h"
 #include "target.h"
 #include <Windows.h>
 #include <commctrl.h>
@@ -82,11 +82,7 @@ void checked_hr(HRESULT result,std::string_view operation) {if(FAILED(result)) t
 std::filesystem::path utf8_path(std::string_view text) {return std::filesystem::path(std::u8string(text.begin(),text.end()));}
 std::wstring wide(std::string_view text) {return utf8_path(text).wstring();}
 std::string text_of(const std::filesystem::path& path) {return xbox_native::path_text(path);}
-bool same_digest(std::string_view a,std::string_view b) {
-    return a.size()==b.size() && std::ranges::equal(a,b,[](char x,char y) {
-        return std::toupper(static_cast<unsigned char>(x))==std::toupper(static_cast<unsigned char>(y));
-    });
-}
+using xbox_native::same_digest;
 std::string file_digest(const std::filesystem::path& path) {xbox_native::File file(path);return xbox_native::sha256(file,0,file.size());}
 std::filesystem::path module_path() {
     std::array<wchar_t,32768> path{};const auto count=GetModuleFileNameW(nullptr,path.data(),DWORD(path.size()));
@@ -226,82 +222,18 @@ void extract_payload(const std::filesystem::path& directory,const std::vector<En
             throw std::runtime_error("Installed file failed verification: "+text_of(entry.path));
     }
 }
-std::unique_ptr<xbox_native::Disc> open_disc(const std::filesystem::path& path) {
-    if(!std::filesystem::is_regular_file(path)) throw std::runtime_error("Choose your Scooby-Doo! Mystery Mayhem disc image file.");
-    try {return std::make_unique<xbox_native::Disc>(path);}
-    catch(const std::exception& error) {throw std::runtime_error(std::string("The selected file is not a readable Xbox XISO image (")+error.what()+").");}
-}
-// knowledge/supported_target.json names the one executable this build translates.
-xbox_native::DiscEntry verified_executable(xbox_native::Disc& disc) {
-    const auto entry=disc.lookup("default.xbe");
-    if(!entry || entry->directory || entry->size!=xbox_native::target::file_size ||
-       !same_digest(disc.file_sha256(*entry,0,entry->size),xbox_native::target::sha256))
-        throw std::runtime_error("Select the supported Xbox release: Scooby-Doo! Mystery Mayhem (USA, Europe) (En,Fr,De).");
-    return *entry;
-}
+using xbox_native::open_disc;
+using xbox_native::verified_executable;
 // Prepares data\local\default.xbe, the optional data\local\game.iso and the
 // media lines of data\user\settings.cfg in the staging folder. Settings name the
 // final installation paths; the player's other preferences are preserved.
 void install_game_files(const std::filesystem::path& iso,const std::filesystem::path& staging,const std::filesystem::path& root,bool copy_disc) {
-    auto disc=open_disc(iso);const auto entry=verified_executable(*disc);
-    const auto local=staging/"data"/"local",user=staging/"data"/"user";
-    std::filesystem::create_directories(local);std::filesystem::create_directories(user);
-    const auto image=local/"game.iso";
-    report(3,0,copy_disc?"Copying your game image":"Preparing game files");
-    const bool same_image=std::filesystem::exists(image) && std::filesystem::equivalent(iso,image);
-    if(copy_disc && !same_image) {
-        if(std::filesystem::space(local).available<disc->size()+entry.size+16*1024*1024)
-            throw std::runtime_error("There is not enough free space to copy the game image. Choose another folder or keep the image in its current location.");
-        {
-            xbox_native::File source(iso);std::ofstream output(image,std::ios::binary|std::ios::noreplace);
-            if(!output) throw std::runtime_error("Cannot create the copied game image.");
-            output.exceptions(std::ios::failbit|std::ios::badbit);
-            std::vector<std::byte> buffer(4*1024*1024);unsigned previous=101;
-            for(std::uint64_t offset=0;offset<source.size();) {
-                cancellation();const auto count=std::min<std::uint64_t>(buffer.size(),source.size()-offset);
-                source.read(offset,std::span(buffer).first(static_cast<std::size_t>(count)));
-                output.write(reinterpret_cast<const char*>(buffer.data()),static_cast<std::streamsize>(count));offset+=count;
-                const auto percent=static_cast<unsigned>(offset*100/source.size());
-                if(percent!=previous) {report(3,percent,"Copying your game image");previous=percent;}
-            }
-            output.close();
-        }
-        cancellation();
-        auto copied=open_disc(image);verified_executable(*copied);
-    }
-    cancellation();
-    report(3,100,"Extracting the game executable");
-    const auto executable=local/"default.xbe";
-    {
-        std::ofstream output(executable,std::ios::binary|std::ios::noreplace);
-        if(!output) throw std::runtime_error("Cannot create the game executable.");
-        output.exceptions(std::ios::failbit|std::ios::badbit);
-        std::vector<std::byte> buffer(1024*1024);
-        for(std::uint64_t offset=0;offset<entry.size;) {
-            const auto count=static_cast<std::size_t>(std::min<std::uint64_t>(buffer.size(),entry.size-offset));
-            disc->read(entry,offset,std::span(buffer).first(count));
-            output.write(reinterpret_cast<const char*>(buffer.data()),static_cast<std::streamsize>(count));offset+=count;
-        }
-        output.close();
-    }
-    if(!same_digest(file_digest(executable),xbox_native::target::sha256)) throw std::runtime_error("Extracted game executable failed verification.");
-    std::string preferences;
-    const auto settings=root/"data"/"user"/"settings.cfg";
-    if(std::filesystem::exists(settings)) {
-        if(std::filesystem::file_size(settings)>256*1024) throw std::runtime_error("The existing settings.cfg exceeds 256 KiB.");
-        std::ifstream input(settings,std::ios::binary);std::string line;
-        if(!input) throw std::runtime_error("Cannot read the retained settings file.");
-        while(std::getline(input,line)) {
-            if(line.ends_with('\r')) line.pop_back();
-            if(!line.empty() && !line.starts_with("xbe=") && !line.starts_with("disc=")) preferences+=line+'\n';
-        }
-        if(!input.eof() || input.bad()) throw std::runtime_error("Cannot finish reading the retained settings file.");
-    }
-    const auto disc_path=copy_disc?root/"data"/"local"/"game.iso":std::filesystem::absolute(iso).lexically_normal();
-    const auto xbe=text_of(root/"data"/"local"/"default.xbe"),image_path=text_of(disc_path);
-    if((xbe+image_path).find_first_of("\r\n")!=std::string::npos) throw std::runtime_error("The game-image path contains a line break.");
-    xbox_native::write_text(user/"settings.cfg","xbe="+xbe+"\ndisc="+image_path+'\n'+preferences);
-    report(3,100,"Game files ready");
+    xbox_native::GameFilesRequest request;
+    request.iso=iso;request.local=staging/"data"/"local";request.settings=staging/"data"/"user"/"settings.cfg";
+    request.previous_settings=root/"data"/"user"/"settings.cfg";
+    request.xbe_setting=root/"data"/"local"/"default.xbe";request.copied_disc_setting=root/"data"/"local"/"game.iso";
+    request.copy_disc=copy_disc;
+    xbox_native::install_game_files(request,[](unsigned percent,std::string_view phase) {report(3,percent,phase);},cancellation);
 }
 void shortcut(const std::filesystem::path& destination,const std::filesystem::path& root) {
     ComPtr<IShellLinkW> link;checked_hr(CoCreateInstance(CLSID_ShellLink,nullptr,CLSCTX_INPROC_SERVER,IID_PPV_ARGS(&link)),"Cannot create the game shortcut");

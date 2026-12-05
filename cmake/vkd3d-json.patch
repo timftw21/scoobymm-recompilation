@@ -1,0 +1,44 @@
+--- a/configure
++++ b/configure
+@@ -5824,7 +5824,7 @@
+ fi
+ { printf '%s\n' "$as_me:${as_lineno-$LINENO}: checking for perl module JSON" >&5
+ printf %s "checking for perl module JSON... " >&6; }
+-          if $PERL -e "use JSON;" 2>&5
++          if $PERL -e "use JSON::PP;" 2>&5
+ then :
+   { printf '%s\n' "$as_me:${as_lineno-$LINENO}: result: yes" >&5
+ printf '%s\n' "yes" >&6; }
+--- a/configure.ac
++++ b/configure.ac
+@@ -35,7 +35,7 @@
+ 
+ AC_CHECK_PROGS([PERL], [perl], [none])
+ AS_IF([test "$PERL" = "none"], [AC_MSG_ERROR([no suitable perl found. Please install the 'perl-base' package.])])
+-VKD3D_CHECK_PERL_MODULE([JSON],
++VKD3D_CHECK_PERL_MODULE([JSON::PP],
+                         [AC_MSG_ERROR([perl module 'JSON' not found. Please install the 'libjson-perl' package.])])
+ 
+ AC_CHECK_PROGS([FLEX], [flex], [none])
+--- a/libs/vkd3d-shader/make_spirv
++++ b/libs/vkd3d-shader/make_spirv
+@@ -18,7 +18,7 @@
+ 
+ use strict;
+ use warnings;
+-use JSON;
++use JSON::PP;
+ use open ':utf8';
+ binmode STDOUT, ':utf8';
+ 
+--- a/demos/make_objc
++++ b/demos/make_objc
+@@ -18,7 +18,7 @@
+ 
+ use strict;
+ use warnings;
+-use JSON;
++use JSON::PP;
+ use open ':utf8';
+ binmode STDOUT, ':utf8';
+ 

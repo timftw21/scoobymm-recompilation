@@ -58,9 +58,9 @@ InterfaceUpscaler::InterfaceUpscaler(ID3D11Device* device, ID3D11DeviceContext* 
     : device_(device), context_(context), tile_(tile) {
     if (tile < 8 || tile > interface_tile) throw std::runtime_error("Invalid HUD upscaler tile size");
     const std::pair<ShaderKind, Ptr<ID3D11ComputeShader>*> shaders[]{
-        {ShaderKind::interface_classify, &classify_}, {ShaderKind::interface_bleed, &bleed_},
-        {ShaderKind::interface_conv_first, &first_}, {ShaderKind::interface_conv, &conv_},
-        {ShaderKind::interface_compose, &compose_}, {ShaderKind::interface_filter, &filter_}};
+        {ShaderKind::interface_classify, std::addressof(classify_)}, {ShaderKind::interface_bleed, std::addressof(bleed_)},
+        {ShaderKind::interface_conv_first, std::addressof(first_)}, {ShaderKind::interface_conv, std::addressof(conv_)},
+        {ShaderKind::interface_compose, std::addressof(compose_)}, {ShaderKind::interface_filter, std::addressof(filter_)}};
     for (const auto& [kind, shader] : shaders) {
         const auto binary = shader_binary(kind);
         checked_ui(device->CreateComputeShader(binary.bytes.data(), binary.bytes.size(), nullptr, shader->ReleaseAndGetAddressOf()),

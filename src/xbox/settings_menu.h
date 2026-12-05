@@ -1,6 +1,7 @@
 #pragma once
 #include "settings.h"
 #include <cstdint>
+#include <memory>
 #include <string>
 
 struct SDL_Window;
@@ -45,6 +46,9 @@ private:
     Request confirm_{};
     void confirm_dialog();
     bool browse(std::filesystem::path&, bool disc);
+    struct FileDialog;
+    std::shared_ptr<FileDialog> dialog_; // A pending asynchronous file picker (Linux).
+    bool poll_dialog();
     bool media_page(bool playing);
     bool controls_page();
     void bind(int control, bool pad, int key, PadInput);

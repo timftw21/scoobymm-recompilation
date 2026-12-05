@@ -1,0 +1,128 @@
+#include "game_files.h"
+#include "target.h"
+#include <algorithm>
+#include <fstream>
+#include <stdexcept>
+#include <string>
+#include <vector>
+
+namespace xbox_native {
+std::unique_ptr<Disc> open_disc(const std::filesystem::path& path) {
+    if (!std::filesystem::is_regular_file(path)) throw std::runtime_error("Choose your Scooby-Doo! Mystery Mayhem disc image file.");
+    try { return std::make_unique<Disc>(path); }
+    catch (const std::exception& error) {
+        throw std::runtime_error(std::string("The selected file is not a readable Xbox XISO image (") + error.what() + ").");
+    }
+}
+
+DiscEntry verified_executable(Disc& disc) {
+    const auto entry = disc.lookup("default.xbe");
+    if (!entry || entry->directory || entry->size != target::file_size ||
+        !same_digest(disc.file_sha256(*entry, 0, entry->size), target::sha256))
+        throw std::runtime_error("Select the supported Xbox release: Scooby-Doo! Mystery Mayhem (USA, Europe) (En,Fr,De).");
+    return *entry;
+}
+
+namespace {
+// Files appear under their final names only once complete, so an interrupted
+// import never leaves half of one behind.
+void publish(const std::filesystem::path& finished, const std::filesystem::path& name) {
+    std::filesystem::rename(finished, name);
+}
+struct Partial {
+    std::filesystem::path path;
+    bool done = false;
+    ~Partial() { if (!done) { std::error_code ignored; std::filesystem::remove(path, ignored); } }
+};
+}
+
+void install_game_files(const GameFilesRequest& request, const InstallProgress& progress,
+                        const std::function<void()>& cancellation) {
+    const auto report = [&](unsigned percent, std::string_view phase) { if (progress) progress(percent, phase); };
+    const auto check = [&] { if (cancellation) cancellation(); };
+    auto disc = open_disc(request.iso);
+    const auto entry = verified_executable(*disc);
+    std::filesystem::create_directories(request.local);
+    std::filesystem::create_directories(request.settings.parent_path());
+    const auto image = request.local / "game.iso";
+    report(0, request.copy_disc ? "Copying your game image" : "Preparing game files");
+    const bool same_image = std::filesystem::exists(image) && std::filesystem::equivalent(request.iso, image);
+    if (request.copy_disc && !same_image) {
+        if (std::filesystem::space(request.local).available < disc->size() + entry.size + 16 * 1024 * 1024)
+            throw std::runtime_error("There is not enough free space to copy the game image. Choose another folder or keep the image in its current location.");
+        Partial copy{image.string() + ".copying"};
+        {
+            File source(request.iso);
+            std::ofstream output(copy.path, std::ios::binary | std::ios::noreplace);
+            if (!output) throw std::runtime_error("Cannot create the copied game image.");
+            output.exceptions(std::ios::failbit | std::ios::badbit);
+            std::vector<std::byte> buffer(4 * 1024 * 1024);
+            unsigned previous = 101;
+            for (std::uint64_t offset = 0; offset < source.size();) {
+                check();
+                const auto count = std::min<std::uint64_t>(buffer.size(), source.size() - offset);
+                source.read(offset, std::span(buffer).first(static_cast<std::size_t>(count)));
+                output.write(reinterpret_cast<const char*>(buffer.data()), static_cast<std::streamsize>(count));
+                offset += count;
+                const auto percent = static_cast<unsigned>(offset * 100 / source.size());
+                if (percent != previous) { report(percent, "Copying your game image"); previous = percent; }
+            }
+            output.close();
+        }
+        check();
+        {
+            auto copied = open_disc(copy.path);
+            verified_executable(*copied);
+        }
+        publish(copy.path, image);
+        copy.done = true;
+    }
+    check();
+    report(100, "Extracting the game executable");
+    const auto executable = request.local / "default.xbe";
+    {
+        Partial extracted{executable.string() + ".extracting"};
+        {
+            std::ofstream output(extracted.path, std::ios::binary | std::ios::noreplace);
+            if (!output) throw std::runtime_error("Cannot create the game executable.");
+            output.exceptions(std::ios::failbit | std::ios::badbit);
+            std::vector<std::byte> buffer(1024 * 1024);
+            for (std::uint64_t offset = 0; offset < entry.size;) {
+                const auto count = static_cast<std::size_t>(std::min<std::uint64_t>(buffer.size(), entry.size - offset));
+                disc->read(entry, offset, std::span(buffer).first(count));
+                output.write(reinterpret_cast<const char*>(buffer.data()), static_cast<std::streamsize>(count));
+                offset += count;
+            }
+            output.close();
+        }
+        File check_file(extracted.path);
+        if (!same_digest(sha256(check_file, 0, check_file.size()), target::sha256))
+            throw std::runtime_error("Extracted game executable failed verification.");
+        publish(extracted.path, executable);
+        extracted.done = true;
+    }
+    std::string preferences;
+    if (std::filesystem::exists(request.previous_settings)) {
+        if (std::filesystem::file_size(request.previous_settings) > 256 * 1024)
+            throw std::runtime_error("The existing settings.cfg exceeds 256 KiB.");
+        std::ifstream input(request.previous_settings, std::ios::binary);
+        std::string line;
+        if (!input) throw std::runtime_error("Cannot read the retained settings file.");
+        while (std::getline(input, line)) {
+            if (line.ends_with('\r')) line.pop_back();
+            if (!line.empty() && !line.starts_with("xbe=") && !line.starts_with("disc=")) preferences += line + '\n';
+        }
+        if (!input.eof() || input.bad()) throw std::runtime_error("Cannot finish reading the retained settings file.");
+    }
+    const auto disc_path = request.copy_disc ? request.copied_disc_setting
+                                              : std::filesystem::absolute(request.iso).lexically_normal();
+    const auto xbe = path_text(request.xbe_setting), image_path = path_text(disc_path);
+    if ((xbe + image_path).find_first_of("\r\n") != std::string::npos)
+        throw std::runtime_error("The game-image path contains a line break.");
+    Partial settings{request.settings.string() + ".writing"};
+    write_text(settings.path, "xbe=" + xbe + "\ndisc=" + image_path + '\n' + preferences);
+    publish(settings.path, request.settings);
+    settings.done = true;
+    report(100, "Game files ready");
+}
+}

@@ -3,6 +3,9 @@
 #include "settings_menu.h"
 
 #include <SDL3/SDL.h>
+#ifndef _WIN32
+#include "embedded.h"
+#endif
 #include <algorithm>
 #include <stdexcept>
 #include <string>
@@ -33,7 +36,13 @@ PlayWindow::PlayWindow(PlayOptions& options) : options_(options), enhanced_(opti
     SDL_SetHint(SDL_HINT_WINDOWS_INTRESOURCE_ICON, "1");
     SDL_SetHint(SDL_HINT_WINDOWS_INTRESOURCE_ICON_SMALL, "1");
     if (!SDL_InitSubSystem(subsystems)) throw std::runtime_error(SDL_GetError());
-    const auto flags = SDL_WINDOW_RESIZABLE | (hidden_ ? SDL_WINDOW_HIDDEN : 0) |
+    // DXVK creates its Vulkan surface from this window on Linux.
+    constexpr SDL_WindowFlags api_flags = SDL_WINDOW_RESIZABLE
+#ifndef _WIN32
+        | SDL_WINDOW_VULKAN
+#endif
+        ;
+    const auto flags = api_flags | (hidden_ ? SDL_WINDOW_HIDDEN : 0) |
         (options.fullscreen && !hidden_ ? SDL_WINDOW_FULLSCREEN : 0);
     // 640, 854 or 1138 pixels wide.
     const auto& shape = aspect_shape(options.aspect);
@@ -43,6 +52,14 @@ PlayWindow::PlayWindow(PlayOptions& options) : options_(options), enhanced_(opti
         SDL_QuitSubSystem(subsystems);
         throw failure;
     }
+#ifndef _WIN32
+    // Windows takes the window icon from the executable's resources.
+    const auto icon_png = application_icon();
+    if (auto* icon = SDL_LoadPNG_IO(SDL_IOFromConstMem(icon_png.data(), icon_png.size()), true)) {
+        SDL_SetWindowIcon(window_, icon);
+        SDL_DestroySurface(icon);
+    }
+#endif
     try {
         renderer_ = std::make_unique<Renderer>(640,480);
         renderer_->attach_window(native_handle());
@@ -73,9 +90,13 @@ PlayWindow::~PlayWindow() {
 }
 
 void* PlayWindow::native_handle() const {
+#ifdef _WIN32
     const auto handle = SDL_GetPointerProperty(SDL_GetWindowProperties(window_), SDL_PROP_WINDOW_WIN32_HWND_POINTER, nullptr);
     if (!handle) throw std::runtime_error("SDL window has no Windows handle");
     return handle;
+#else
+    return window_; // DXVK Native presents to the SDL window itself.
+#endif
 }
 
 bool PlayWindow::launcher() {
@@ -127,6 +148,12 @@ void PlayWindow::pace(int hz) {
     const auto period = 1'000'000'000ULL / hz;
     if (deadline_ > now) SDL_DelayPrecise(deadline_ - now);
     deadline_ = (now > deadline_ + period ? now : deadline_) + period;
+}
+
+bool PlayWindow::restart_due(std::uint32_t scanout) {
+    if (!options_.restart_at || scanout < options_.restart_at) return false;
+    options_.restart = true;
+    return true;
 }
 
 float PlayWindow::gain() const {
@@ -203,11 +230,18 @@ bool PlayWindow::poll() {
             event.type == SDL_EVENT_MOUSE_BUTTON_UP || event.type == SDL_EVENT_MOUSE_WHEEL) mouse_moved_ = now;
         if (event.type == SDL_EVENT_WINDOW_FOCUS_GAINED) focused_ = true;
         if (event.type == SDL_EVENT_WINDOW_FOCUS_LOST) focused_ = false;
-        // Esc and Guide open and close settings during play. Esc leaves the launcher;
-        // during play, Exit game in settings closes the game.
+        // Esc and Guide open and close settings during play. Steam Input keeps the
+        // Guide button for Steam, so Back and Start pressed together do the same.
+        // Esc leaves the launcher; during play, Exit game in settings closes the game.
         const bool escape = event.type == SDL_EVENT_KEY_DOWN && !event.key.repeat && event.key.scancode == SDL_SCANCODE_ESCAPE;
         const bool guide = event.type == SDL_EVENT_GAMEPAD_BUTTON_DOWN && event.gbutton.button == SDL_GAMEPAD_BUTTON_GUIDE;
-        if (playing_ && (escape || guide)) menu_->visible = !menu_->visible;
+        const bool chord = [&] {
+            if (event.type != SDL_EVENT_GAMEPAD_BUTTON_DOWN || !gamepad_ || event.gbutton.which != SDL_GetGamepadID(gamepad_)) return false;
+            if (event.gbutton.button == SDL_GAMEPAD_BUTTON_BACK) return SDL_GetGamepadButton(gamepad_, SDL_GAMEPAD_BUTTON_START);
+            if (event.gbutton.button == SDL_GAMEPAD_BUTTON_START) return SDL_GetGamepadButton(gamepad_, SDL_GAMEPAD_BUTTON_BACK);
+            return false;
+        }();
+        if (playing_ && (escape || guide || chord)) menu_->visible = !menu_->visible;
         else if (escape) return false;
         if (event.type == SDL_EVENT_QUIT || event.type == SDL_EVENT_WINDOW_CLOSE_REQUESTED) return false;
         if (event.type == SDL_EVENT_GAMEPAD_ADDED || event.type == SDL_EVENT_GAMEPAD_REMOVED) refresh_gamepad();

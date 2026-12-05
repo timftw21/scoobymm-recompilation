@@ -57,6 +57,12 @@ install_manifest.txt
 *.exp
 *.pch
 
+# Linux AppImage packaging output and unpacked images
+AppDir/
+squashfs-root/
+*.AppImage
+*.AppImage.sha256
+
 # Captures, session reports, and local analysis databases
 /captures/
 /logs/

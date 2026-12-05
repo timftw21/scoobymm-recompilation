@@ -1,6 +1,10 @@
 #include "shaders.h"
 #include "upscaler_model.h"
+#ifdef _WIN32
 #include <Windows.h>
+#else
+#include "embedded.h"
+#endif
 #include <algorithm>
 #include <cstring>
 #include <stdexcept>
@@ -10,14 +14,27 @@ namespace {
 constexpr auto kinds = static_cast<unsigned>(ShaderKind::count);
 constexpr auto header_size = (kinds + 1) * sizeof(std::uint32_t);
 
+// Windows embeds each payload as a resource (resources/scoobymm.rc); Linux
+// links it as a section (resources/embedded.S.in).
+#ifdef _WIN32
+Bytes resource_bytes(const wchar_t* name, const char* missing) {
+    const auto resource = FindResourceW(nullptr, name, MAKEINTRESOURCEW(10));
+    if (!resource) throw std::runtime_error(missing);
+    const auto* data = static_cast<const std::byte*>(LockResource(LoadResource(nullptr, resource)));
+    if (!data) throw std::runtime_error(missing);
+    return {data, SizeofResource(nullptr, resource)};
+}
+#endif
+
 Bytes bank() {
     static const auto bytes = []() -> Bytes {
-        const auto resource = FindResourceW(nullptr, L"SCOOBYMM_SHADERS", MAKEINTRESOURCEW(10));
-        if (!resource) throw std::runtime_error("Missing embedded shader bank");
-        const auto size = SizeofResource(nullptr, resource);
-        const auto* data = static_cast<const std::byte*>(LockResource(LoadResource(nullptr, resource)));
-        if (!data || size < header_size) throw std::runtime_error("Invalid embedded shader bank");
-        return {data, size};
+#ifdef _WIN32
+        const auto bank = resource_bytes(L"SCOOBYMM_SHADERS", "Missing embedded shader bank");
+#else
+        const Bytes bank{scoobymm_shader_bank, std::size_t(scoobymm_shader_bank_end - scoobymm_shader_bank)};
+#endif
+        if (bank.size() < header_size) throw std::runtime_error("Invalid embedded shader bank");
+        return bank;
     }();
     return bytes;
 }
@@ -66,10 +83,13 @@ ShaderBinary shader_binary(ShaderKind kind, const VertexProgram* program) {
 void use_shader_cache(std::filesystem::path) {}
 
 Bytes upscaler_checkpoint() {
-    const auto resource = FindResourceW(nullptr, L"SCOOBYMM_UPSCALER", MAKEINTRESOURCEW(10));
-    if (!resource) throw std::runtime_error("Missing embedded HUD upscaler model");
-    const auto* data = static_cast<const std::byte*>(LockResource(LoadResource(nullptr, resource)));
-    if (!data) throw std::runtime_error("Invalid embedded HUD upscaler model");
-    return {data, SizeofResource(nullptr, resource)};
+#ifdef _WIN32
+    return resource_bytes(L"SCOOBYMM_UPSCALER", "Missing embedded HUD upscaler model");
+#else
+    return {scoobymm_upscaler_model, std::size_t(scoobymm_upscaler_model_end - scoobymm_upscaler_model)};
+#endif
 }
+#ifndef _WIN32
+Bytes application_icon() { return {scoobymm_icon, std::size_t(scoobymm_icon_end - scoobymm_icon)}; }
+#endif
 }

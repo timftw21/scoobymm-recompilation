@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.24)
-project(native_recompiler VERSION 0.4.0 LANGUAGES C CXX)
+project(native_recompiler VERSION 0.5.0 LANGUAGES C CXX)
 
 include(FetchContent)
 set(CMAKE_POLICY_DEFAULT_CMP0077 NEW)
@@ -81,7 +81,7 @@ if(module_count GREATER 0)
 endif()
 configure_file(src/xbox/boot_modules.h.in generated/boot_modules.h @ONLY)
 
-add_library(xbox-media STATIC src/xbox/disc.cpp src/xbox/file.cpp src/xbox/xbe.cpp)
+add_library(xbox-media STATIC src/xbox/disc.cpp src/xbox/file.cpp src/xbox/game_files.cpp src/xbox/xbe.cpp)
 target_compile_features(xbox-media PUBLIC cxx_std_23)
 target_include_directories(xbox-media PRIVATE "${CMAKE_CURRENT_BINARY_DIR}/generated")
 set_target_properties(xbox-media PROPERTIES CXX_EXTENSIONS OFF)
@@ -96,6 +96,23 @@ if(WIN32)
 else()
     find_package(OpenSSL REQUIRED COMPONENTS Crypto)
     target_link_libraries(xbox-media PRIVATE OpenSSL::Crypto)
+    # Linux link size: one section per function and per datum lets lld drop what
+    # nothing references and fold identical functions (the Windows lld-link already
+    # does /OPT:REF,ICF). --icf=safe folds only functions whose address is never
+    # taken (clang's .llvm_addrsig), so address comparisons in libstdc++
+    # (std::function, std::any) stay valid. Only this project's own targets are
+    # affected: DXVK, muon and vkd3d are built by their own commands.
+    function(scoobymm_gc_sections)
+        foreach(target IN LISTS ARGN)
+            target_compile_options(${target} PRIVATE
+                "$<$<COMPILE_LANGUAGE:C,CXX>:-ffunction-sections>" "$<$<COMPILE_LANGUAGE:C,CXX>:-fdata-sections>")
+            get_target_property(type ${target} TYPE)
+            if(type STREQUAL "EXECUTABLE")
+                target_link_options(${target} PRIVATE -Wl,--gc-sections -Wl,--icf=safe)
+            endif()
+        endforeach()
+    endfunction()
+    scoobymm_gc_sections(xbox-media native-recompiler)
 endif()
 if(MSVC)
     target_compile_options(native-recompiler PRIVATE /W4)
@@ -106,33 +123,64 @@ else()
 endif()
 
 set(XBOX_GENERATED_SOURCE "" CACHE PATH "Directory containing the generated Xbox C++ batch")
+set(SCOOBYMM_BUILD_WORKERS 1 CACHE STRING "Compiler jobs of the Linux dependency builds (1..3)")
 if(XBOX_GENERATED_SOURCE)
-    if(NOT WIN32 OR NOT CMAKE_SIZEOF_VOID_P EQUAL 8)
-        message(FATAL_ERROR "The emitted assembly helpers currently target Windows x64")
+    # The emitted helpers are MASM for the Windows x64 ABI (game.asm) and GNU as
+    # for System V x86-64 (game.S).
+    if(NOT CMAKE_SIZEOF_VOID_P EQUAL 8 OR NOT (WIN32 OR (CMAKE_SYSTEM_NAME STREQUAL "Linux" AND CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|amd64)$")))
+        message(FATAL_ERROR "The emitted assembly helpers target Windows x64 and Linux x86-64")
     endif()
-    enable_language(ASM_MASM)
+    if(WIN32)
+        enable_language(ASM_MASM)
+        set(game_helpers "${XBOX_GENERATED_SOURCE}/game.asm")
+        set(floating_helpers src/xbox/cpu_floating.asm)
+    else()
+        if(NOT SCOOBYMM_BUILD_WORKERS MATCHES "^[123]$")
+            message(FATAL_ERROR "SCOOBYMM_BUILD_WORKERS must be 1, 2 or 3")
+        endif()
+        enable_language(ASM)
+        set(game_helpers "${XBOX_GENERATED_SOURCE}/game.S")
+        set(floating_helpers src/xbox/cpu_floating.S)
+    endif()
     file(GLOB generated_shards CONFIGURE_DEPENDS "${XBOX_GENERATED_SOURCE}/game.*.cpp")
     add_library(xbox-recompiled STATIC
-        "${XBOX_GENERATED_SOURCE}/game.cpp" "${XBOX_GENERATED_SOURCE}/game.asm"
-        ${generated_shards} src/xbox/cpu.cpp src/xbox/floating.cpp src/xbox/cpu_floating.asm)
+        "${XBOX_GENERATED_SOURCE}/game.cpp" ${game_helpers}
+        ${generated_shards} src/xbox/cpu.cpp src/xbox/floating.cpp ${floating_helpers})
     target_compile_features(xbox-recompiled PRIVATE cxx_std_23)
     target_include_directories(xbox-recompiled PUBLIC src "${XBOX_GENERATED_SOURCE}")
-    find_package(SDL3 3.4 CONFIG QUIET)
+    if(NOT WIN32)
+        # clang-cl compiles without type-based alias analysis; keep that behavior.
+        target_compile_options(xbox-recompiled PRIVATE "$<$<COMPILE_LANGUAGE:CXX>:-fno-strict-aliasing>")
+    endif()
+    if(WIN32)
+        find_package(SDL3 3.4 CONFIG QUIET)
+    endif()
     if(NOT SDL3_FOUND)
-        set(SDL_SHARED OFF)
-        set(SDL_STATIC ON)
-        foreach(option IN ITEMS SDL_TEST_LIBRARY SDL_TESTS SDL_EXAMPLES SDL_INSTALL SDL_GPU SDL_RENDER SDL_OPENGL SDL_OPENGLES SDL_VULKAN)
+        foreach(option IN ITEMS SDL_TEST_LIBRARY SDL_TESTS SDL_EXAMPLES SDL_INSTALL SDL_GPU SDL_RENDER SDL_OPENGL SDL_OPENGLES)
             set(${option} OFF)
         endforeach()
+        if(WIN32)
+            set(SDL_SHARED OFF)
+            set(SDL_STATIC ON)
+            set(SDL_VULKAN OFF)
+        else()
+            # DXVK Native and the game must load one SDL, so that both see the same windows.
+            set(SDL_SHARED ON)
+            set(SDL_STATIC OFF)
+            set(SDL_VULKAN ON)
+        endif()
         FetchContent_Declare(sdl3
-            URL https://codeload.github.com/libsdl-org/SDL/tar.gz/refs/tags/release-3.4.20
-            URL_HASH SHA256=5CB56D4223A41283F3C2BAF6F1263FBA171692409AE405A50417A7C8E7E28DEB
+            URL https://codeload.github.com/libsdl-org/SDL/tar.gz/refs/tags/release-3.4.22
+            URL_HASH SHA256=57F2E10625FCC9190E3393D1C28DC9162E86C72414C50FFF679D3E3C3519C349
             DOWNLOAD_EXTRACT_TIMESTAMP FALSE)
         FetchContent_MakeAvailable(sdl3)
     endif()
+    if(NOT WIN32)
+        include(cmake/linux.cmake)
+    endif()
     FetchContent_Declare(imgui
-        URL https://codeload.github.com/ocornut/imgui/tar.gz/refs/tags/v1.93.0
-        URL_HASH SHA256=F7BF6BC76E5D79D40D751096663E6C5D18DAF08129DD52E7F7B09E4251C8EEEE
+        URL https://codeload.github.com/ocornut/imgui/tar.gz/refs/tags/v1.93.1
+        URL_HASH SHA256=AB054563B427B32D3096A1BD975813D355AAABECFEB537F13CFDA9D1DEDFE2AF
         DOWNLOAD_EXTRACT_TIMESTAMP FALSE)
     FetchContent_MakeAvailable(imgui)
     include(cmake/imgui-shaders.cmake)
@@ -144,16 +192,24 @@ if(XBOX_GENERATED_SOURCE)
     target_include_directories(scoobymm-imgui PRIVATE src/xbox)
     target_include_directories(scoobymm-imgui PUBLIC "${imgui_SOURCE_DIR}" "${imgui_SOURCE_DIR}/backends")
     target_link_libraries(scoobymm-imgui PRIVATE SDL3::SDL3)
+    if(NOT WIN32)
+        target_link_libraries(scoobymm-imgui PRIVATE scoobymm-dxvk-headers)
+        target_compile_options(scoobymm-imgui PRIVATE -fno-strict-aliasing)
+    endif()
     find_package(Git REQUIRED)
     find_program(CARGO_EXECUTABLE cargo REQUIRED)
     FetchContent_Declare(dsp56300
         GIT_REPOSITORY https://github.com/xemu-project/dsp56300.git
-        GIT_TAG aab3649fc452daf03da8b5e36fdc0c308d874101
+        GIT_TAG 425e1cd343401bc7a1bc1b41558bb834f6f7b5ac
         GIT_SUBMODULES ""
         UPDATE_DISCONNECTED TRUE
         PATCH_COMMAND "${GIT_EXECUTABLE}" apply "${CMAKE_CURRENT_SOURCE_DIR}/cmake/dsp56300-return.patch")
     FetchContent_MakeAvailable(dsp56300)
-    set(dsp_library "${dsp56300_BINARY_DIR}/release/dsp56300_emu_ffi.lib")
+    if(WIN32)
+        set(dsp_library "${dsp56300_BINARY_DIR}/release/dsp56300_emu_ffi.lib")
+    else()
+        set(dsp_library "${dsp56300_BINARY_DIR}/release/libdsp56300_emu_ffi.a")
+    endif()
     add_custom_command(OUTPUT "${dsp_library}"
         COMMAND "${CARGO_EXECUTABLE}" build --locked --release --jobs 2 -p dsp56300-emu-ffi
                 --manifest-path "${dsp56300_SOURCE_DIR}/Cargo.toml" --target-dir "${dsp56300_BINARY_DIR}"
@@ -169,19 +225,39 @@ if(XBOX_GENERATED_SOURCE)
     target_compile_features(xbox-runtime PUBLIC cxx_std_23)
     add_dependencies(xbox-runtime scoobymm-dsp)
     target_include_directories(xbox-runtime PRIVATE "${dsp56300_SOURCE_DIR}/crates/emu-ffi/include")
-    target_link_libraries(xbox-runtime PRIVATE "${dsp_library}" ws2_32 userenv bcrypt ntdll)
     target_include_directories(xbox-runtime PRIVATE "${CMAKE_CURRENT_BINARY_DIR}/generated")
-    target_compile_options(xbox-runtime PRIVATE /W4)
     set_target_properties(xbox-runtime PROPERTIES CXX_EXTENSIONS OFF)
-    target_link_libraries(xbox-runtime PRIVATE xbox-media xbox-recompiled SDL3::SDL3 scoobymm-imgui d3d11 dxgi windowscodecs ole32 advapi32 comdlg32)
+    if(WIN32)
+        target_sources(xbox-runtime PRIVATE src/xbox/host_windows.cpp)
+        target_link_libraries(xbox-runtime PRIVATE "${dsp_library}" ws2_32 userenv bcrypt ntdll)
+        target_compile_options(xbox-runtime PRIVATE /W4)
+        target_link_libraries(xbox-runtime PRIVATE xbox-media xbox-recompiled SDL3::SDL3 scoobymm-imgui d3d11 dxgi windowscodecs ole32 advapi32 comdlg32)
+    else()
+        target_sources(xbox-runtime PRIVATE src/xbox/host_posix.cpp)
+        # The DSP library is Rust: its standard library needs pthread, dl and libm.
+        target_link_libraries(xbox-runtime PRIVATE "${dsp_library}" Threads::Threads ${CMAKE_DL_LIBS} m)
+        target_compile_options(xbox-runtime PRIVATE -Wall -Wextra -fno-strict-aliasing)
+        target_link_libraries(xbox-runtime PUBLIC scoobymm-dxvk-headers)
+        target_link_libraries(xbox-runtime PRIVATE xbox-media xbox-recompiled SDL3::SDL3 scoobymm-imgui
+                              scoobymm-dxvk-d3d11 scoobymm-dxvk-dxgi OpenSSL::Crypto)
+    endif()
     target_compile_definitions(native-recompiler PRIVATE XBOX_OFFLINE_BOOT=1)
     target_sources(native-recompiler PRIVATE src/xbox/stream_check.cpp src/xbox/shader_compiler.cpp)
     # The verified HUD upscaler checkpoint (resources/upscaler): the game embeds
     # it as a resource and the tool reads it from the source tree.
     set(upscaler_model "${CMAKE_CURRENT_SOURCE_DIR}/resources/upscaler/realesr-animevideov3.pth")
     target_compile_definitions(native-recompiler PRIVATE SCOOBYMM_UPSCALER_MODEL="${upscaler_model}")
-    target_link_libraries(native-recompiler PRIVATE xbox-runtime d3dcompiler)
-    enable_language(RC)
+    if(NOT WIN32)
+        target_compile_definitions(native-recompiler PRIVATE SCOOBYMM_ICON="${CMAKE_CURRENT_SOURCE_DIR}/resources/scoobymm.png")
+    endif()
+    if(WIN32)
+        target_link_libraries(native-recompiler PRIVATE xbox-runtime d3dcompiler)
+        enable_language(RC)
+    else()
+        # Offline HLSL compilation, with vkd3d-shader built by cmake/posix-dependencies.sh.
+        target_link_libraries(native-recompiler PRIVATE xbox-runtime PkgConfig::SCOOBYMM_VKD3D)
+        target_compile_options(native-recompiler PRIVATE -fno-strict-aliasing)
+    endif()
     set(XBOX_EXECUTABLE "${CMAKE_CURRENT_SOURCE_DIR}/data/local/default.xbe" CACHE FILEPATH "Verified Xbox executable for material shader generation")
     set(shader_bank "${CMAKE_CURRENT_BINARY_DIR}/generated/scoobymm-shaders.bin")
     add_custom_command(OUTPUT "${shader_bank}"
@@ -190,26 +266,67 @@ if(XBOX_GENERATED_SOURCE)
         COMMENT "Compiling renderer and Xbox material shaders"
         VERBATIM)
     add_custom_target(scoobymm-shaders DEPENDS "${shader_bank}")
-    add_executable(scoobymm src/play.cpp src/xbox/shader_bank.cpp resources/scoobymm.rc)
+    if(WIN32)
+        add_executable(scoobymm src/play.cpp src/xbox/shader_bank.cpp resources/scoobymm.rc)
+        set_source_files_properties(resources/scoobymm.rc PROPERTIES
+            OBJECT_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/resources/scoobymm.ico;${shader_bank};${upscaler_model}")
+        target_compile_options(scoobymm PRIVATE /W4)
+        # A windowed program: players get no console. Command-line runs attach to
+        # their console or keep their redirected output (src/play.cpp).
+        set_target_properties(scoobymm PROPERTIES CXX_EXTENSIONS OFF WIN32_EXECUTABLE ON)
+        target_link_options(scoobymm PRIVATE /ENTRY:wmainCRTStartup)
+    else()
+        # The payloads are linked as sections (resources/embedded.S.in).
+        set(SCOOBYMM_SHADER_BANK "${shader_bank}")
+        set(SCOOBYMM_UPSCALER_MODEL "${upscaler_model}")
+        set(SCOOBYMM_ICON "${CMAKE_CURRENT_SOURCE_DIR}/resources/scoobymm.png")
+        foreach(input IN ITEMS SCOOBYMM_SHADER_BANK SCOOBYMM_UPSCALER_MODEL SCOOBYMM_ICON)
+            if(${input} MATCHES "[\"\\\\]" OR NOT IS_ABSOLUTE "${${input}}")
+                message(FATAL_ERROR "Embedded inputs need absolute paths without quotes or backslashes: ${${input}}")
+            endif()
+        endforeach()
+        configure_file(resources/embedded.S.in generated/embedded.S @ONLY)
+        add_executable(scoobymm src/play.cpp src/xbox/shader_bank.cpp "${CMAKE_CURRENT_BINARY_DIR}/generated/embedded.S")
+        set_property(SOURCE "${CMAKE_CURRENT_BINARY_DIR}/generated/embedded.S" APPEND PROPERTY
+            OBJECT_DEPENDS "${shader_bank}" "${upscaler_model}" "${SCOOBYMM_ICON}")
+        target_compile_options(scoobymm PRIVATE -Wall -Wextra)
+        set_target_properties(scoobymm native-recompiler PROPERTIES INSTALL_RPATH "$ORIGIN/lib")
+        set_target_properties(scoobymm PROPERTIES CXX_EXTENSIONS OFF)
+    endif()
     add_dependencies(scoobymm scoobymm-shaders)
-    set_source_files_properties(resources/scoobymm.rc PROPERTIES
-        OBJECT_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/resources/scoobymm.ico;${shader_bank};${upscaler_model}")
     target_include_directories(scoobymm PRIVATE "${CMAKE_CURRENT_BINARY_DIR}/generated")
-    target_compile_options(scoobymm PRIVATE /W4)
     target_link_libraries(scoobymm PRIVATE xbox-runtime)
-    # A windowed program: players get no console. Command-line runs attach to
-    # their console or keep their redirected output (src/play.cpp).
-    set_target_properties(scoobymm PROPERTIES CXX_EXTENSIONS OFF WIN32_EXECUTABLE ON)
-    target_link_options(scoobymm PRIVATE /ENTRY:wmainCRTStartup)
+    if(NOT WIN32)
+        target_link_libraries(scoobymm PRIVATE SDL3::SDL3) # play.cpp's failure dialog
+        scoobymm_gc_sections(xbox-recompiled scoobymm-imgui xbox-runtime scoobymm)
+    endif()
     # The Runtime component is the release payload (tools/Package.ps1): no disc
     # media, extracted executables, settings, saves, reports or generated source.
     install(TARGETS scoobymm RUNTIME DESTINATION . COMPONENT Runtime)
+    if(NOT WIN32)
+        install(TARGETS SDL3-shared LIBRARY DESTINATION lib COMPONENT Runtime NAMELINK_SKIP)
+        install(FILES ${scoobymm_dxvk_libraries} DESTINATION lib COMPONENT Runtime)
+        foreach(component IN ITEMS d3d11 dxgi)
+            install(FILES "${scoobymm_dxvk_library_dir}/libdxvk_${component}.so.0" DESTINATION lib COMPONENT Runtime)
+        endforeach()
+        install(FILES resources/scoobymm.png DESTINATION resources COMPONENT Runtime)
+        install(FILES resources/scoobymm.desktop DESTINATION . COMPONENT Runtime)
+        # The shipped libraries and what is compiled into them.
+        install(FILES "${sdl3_SOURCE_DIR}/LICENSE.txt" DESTINATION licenses RENAME SDL3.txt COMPONENT Runtime)
+        install(FILES "${scoobymm_dxvk_source_SOURCE_DIR}/LICENSE" DESTINATION licenses RENAME DXVK.txt COMPONENT Runtime)
+        install(FILES "${scoobymm_dxvk_source_SOURCE_DIR}/subprojects/dxbc-spirv/LICENSE" DESTINATION licenses
+                RENAME dxbc-spirv.txt COMPONENT Runtime)
+        install(FILES "${scoobymm_dxvk_source_SOURCE_DIR}/subprojects/libdisplay-info/LICENSE" DESTINATION licenses
+                RENAME libdisplay-info.txt COMPONENT Runtime)
+    endif()
     install(FILES knowledge/supported_target.json DESTINATION knowledge COMPONENT Runtime)
     install(FILES LICENSE THIRD_PARTY_NOTICES.txt DESTINATION . COMPONENT Runtime)
     install(FILES resources/dsp56300-notices.txt DESTINATION resources COMPONENT Runtime)
-    set(CMAKE_INSTALL_SYSTEM_RUNTIME_DESTINATION .)
-    set(CMAKE_INSTALL_SYSTEM_RUNTIME_COMPONENT Runtime)
-    include(InstallRequiredSystemLibraries)
+    if(WIN32)
+        set(CMAKE_INSTALL_SYSTEM_RUNTIME_DESTINATION .)
+        set(CMAKE_INSTALL_SYSTEM_RUNTIME_COMPONENT Runtime)
+        include(InstallRequiredSystemLibraries)
+    endif()
 endif()
 
 set(SCOOBYMM_INSTALLER_PAYLOAD "" CACHE FILEPATH "Release payload cabinet built by tools/Package.ps1")
@@ -217,7 +334,7 @@ set(SCOOBYMM_INSTALLER_MANIFEST "" CACHE FILEPATH "Release payload manifest buil
 if(WIN32 AND SCOOBYMM_INSTALLER_PAYLOAD AND SCOOBYMM_INSTALLER_MANIFEST)
     enable_language(RC)
     configure_file(resources/installer.rc.in generated/installer.rc @ONLY)
-    add_executable(scoobymm-setup WIN32 src/installer.cpp src/xbox/disc.cpp src/xbox/file.cpp
+    add_executable(scoobymm-setup WIN32 src/installer.cpp src/xbox/disc.cpp src/xbox/file.cpp src/xbox/game_files.cpp
         resources/installer.manifest "${CMAKE_CURRENT_BINARY_DIR}/generated/installer.rc")
     # Setup runs before the Visual C++ runtime it installs beside the game.
     set_property(TARGET scoobymm-setup PROPERTY MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")

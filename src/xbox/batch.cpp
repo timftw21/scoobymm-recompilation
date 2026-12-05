@@ -735,7 +735,7 @@ std::map<Field,std::set<Word>> saved_interfaces(const std::map<Word,CallSources>
 }
 
 GeneratedModules generate_modules(const Path& disc, const Xbe& image, const Decoder& decoder, const Path& staging,
-                                  std::map<std::string, std::string>& assembly, CallEvidence& evidence, bool emit) {
+                                  std::map<std::string, NativeHelper>& assembly, CallEvidence& evidence, bool emit) {
     std::optional<Disc> media;
     LogicIndex inventory;
     if (!disc.empty()) {
@@ -1538,7 +1538,7 @@ GeneratedModules generate_modules(const Path& disc, const Xbe& image, const Deco
         const auto facts=named_arguments.find(named);
         // With no named caller the stored routine stays at its zero initial value.
         bool known=facts==named_arguments.end() ? named_callers[named].empty() : named_callers[named].size()==facts->second.size();
-        if (known) for (const auto& fact:facts->second) {
+        if (known && facts!=named_arguments.end()) for (const auto& fact:facts->second) {
             const auto value=fact.values[argument];
             if (fact.routine[argument]) routines.emplace(fact.symbol,value.base);
             else if (value!=PointerValue{PointerSource::constant,0}) known=false;
@@ -2787,7 +2787,7 @@ int recompile_xbe(const Path& input, const Path& maps, const Path& output, bool 
     std::array<std::string, shard_count + 1> shards;
     std::array<bool, shard_count + 1> uses_unwind{};
     std::array<std::set<Word>, shard_count + 1> extra_declarations;
-    std::map<std::string, std::string> assembly;
+    std::map<std::string, NativeHelper> assembly;
     std::ostringstream header, index, index_declarations;
     std::set<Word> symbols;
 
@@ -2901,12 +2901,19 @@ int recompile_xbe(const Path& input, const Path& maps, const Path& output, bool 
         const auto summary = report(image, program, assembly.size(), complete, targets_verified, modules);
         write_text(staging / "batch.json", summary);
         if (complete || allow_partial) {
-            std::ostringstream helpers;
+            // The same helpers in each host's assembler: MASM for Windows x64 and GNU as for System V.
+            std::ostringstream helpers, system_v;
             helpers << "option casemap:none\n.code\n";
-            for (const auto& [name, code] : assembly) helpers << code << '\n';
+            system_v << ".intel_syntax noprefix\n.text\n";
+            for (const auto& [name, helper] : assembly) {
+                helpers << masm_helper(name, helper) << '\n';
+                system_v << gas_helper(name, helper) << '\n';
+            }
             helpers << "END\n";
+            system_v << ".section .note.GNU-stack,\"\",@progbits\n";
             write_text(staging / "game.h", header.str());
             write_text(staging / "game.asm", helpers.str());
+            write_text(staging / "game.S", system_v.str());
             for (unsigned i = 0; i < shards.size(); ++i) if (!shards[i].empty()) {
                 std::string declarations;
                 for (const auto entry : extra_declarations[i]) {
