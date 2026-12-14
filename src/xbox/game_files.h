@@ -22,6 +22,8 @@ struct GameFilesRequest {
 };
 
 std::unique_ptr<Disc> open_disc(const std::filesystem::path&);
+// Names owned by the renderer in the user's HUD cache directory.
+bool hud_cache_file(const std::filesystem::path&);
 // The one executable this build translates (knowledge/supported_target.json).
 DiscEntry verified_executable(Disc&);
 // Throws with a message a player can act on. The calls report through progress

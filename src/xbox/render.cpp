@@ -1,4 +1,5 @@
 #include "render.h"
+#include "game_files.h"
 #include "interface_upscaler.h"
 #include "movie_filter.h"
 #include "shaders.h"
@@ -24,6 +25,7 @@
 #include <optional>
 #include <stdexcept>
 #include <tuple>
+#include <utility>
 
 using Microsoft::WRL::ComPtr;
 namespace xbox_native {
@@ -186,7 +188,13 @@ PipelineKey pipeline_key(const RenderState& state) {
          std::uint32_t(state.cull), std::uint32_t(state.front_ccw),
          state.depth_function, state.blend_source, state.blend_destination, state.blend_equation,
          state.cull_face, state.color_mask}) key[i++] = value;
-    for (unsigned n = 0; n < 4; ++n) for (auto value : {state.texture_address[n],state.texture_filter[n],state.texture_lod[n],state.texture_border_color[n]}) key[i++] = value;
+    for (unsigned n = 0; n < 4; ++n) {
+        // The same sampler can be cached while a texture stage is disabled.
+        const auto filter=state.texture_filter[n];
+        if (state.texture_modes[n] && (((filter >> 16) & 255) > 6 || ((filter >> 24) & 15) > 2))
+            throw std::runtime_error("Unsupported NV097 convolution filter");
+        for (auto value : {state.texture_address[n],filter,state.texture_lod[n],state.texture_border_color[n]}) key[i++] = value;
+    }
     for(auto value : {std::uint32_t(state.stencil_test),state.stencil_test ? state.stencil_function : 0U,
         state.stencil_test ? state.stencil_read_mask : 0U,state.stencil_test ? state.stencil_write_mask : 0U,
         state.stencil_test ? state.stencil_fail : 0U,state.stencil_test ? state.stencil_depth_fail : 0U,
@@ -539,7 +547,8 @@ struct Renderer::Impl {
     void finish_enlargements(double target_ms);
     bool recording = false, ended = false;
     static constexpr UINT max_vertices = 32768, max_indices = max_vertices * 6;
-    static constexpr UINT vertex_capacity = max_vertices * sizeof(ProgramVertex);
+    // Packed draws prepend current attribute values and align each of 16 streams.
+    static constexpr UINT vertex_capacity = (max_vertices + 1) * sizeof(ProgramVertex) + 16 * 16;
     static constexpr UINT index_capacity = max_indices * sizeof(std::uint32_t);
     UINT vertex_cursor = vertex_capacity, index_cursor = index_capacity;
 
@@ -912,7 +921,7 @@ void Renderer::grow_target(std::uint32_t target,std::uint32_t width,std::uint32_
 void Renderer::copy_target(std::uint32_t destination) {
     auto& r=*impl_;
     const auto found=r.targets.find(destination);
-    if(found==r.targets.end() || destination==r.current_target || found->second.width!=r.width || found->second.height!=r.height ||
+    if(found==r.targets.end() || found->second.image.get()==r.current_image || found->second.width!=r.width || found->second.height!=r.height ||
         found->second.color_format!=r.targets.at(r.current_target).color_format)
         throw std::runtime_error("Target copy requires a distinct target with matching dimensions");
     r.unbind_textures();r.context->OMSetRenderTargets(0,nullptr,nullptr);
@@ -1274,11 +1283,12 @@ bool Renderer::Impl::load_enlargement(std::uint64_t content,unsigned width,unsig
     if(!file) return false;
     HudDiskHeader header{},expected=hud_disk_header(w,h,false);
     if(!file.read(reinterpret_cast<char*>(&header),sizeof(header))) return false;
+    if(header.network>1) return false;
     expected.network=header.network;
     if(std::memcmp(&header,&expected,sizeof(header))) return false;
     std::vector<std::byte> pixels(std::size_t(w)*h*4);
     if(!file.read(reinterpret_cast<char*>(pixels.data()),static_cast<std::streamsize>(pixels.size())) ||
-       file.peek()!=std::char_traits<char>::eof()) return false;
+       file.peek()!=std::char_traits<char>::eof() || file.bad()) return false;
     D3D11_TEXTURE2D_DESC desc{};
     desc.Width=w;desc.Height=h;desc.MipLevels=0;desc.ArraySize=1;
     desc.Format=DXGI_FORMAT_R8G8B8A8_UNORM;desc.SampleDesc.Count=1;
@@ -1300,8 +1310,8 @@ bool Renderer::Impl::load_enlargement(std::uint64_t content,unsigned width,unsig
 void Renderer::Impl::save_enlargement(std::uint64_t content,const InterfaceUpscaler::Result& result) {
     if(hud_disk.empty() || hud_saves.size()>=32) return;
     const auto path=hud_disk_path(content);
-    std::error_code error;
-    if(std::filesystem::exists(path,error)) return;
+    // A rejected or stale disk entry must be replaceable after recomputation.
+    if(std::ranges::find(hud_saves,path,&HudSave::path)!=hud_saves.end()) return;
     ComPtr<ID3D11Resource> resource;result.view->GetResource(&resource);
     D3D11_TEXTURE2D_DESC desc{};
     desc.Width=result.width;desc.Height=result.height;desc.MipLevels=desc.ArraySize=1;
@@ -1320,22 +1330,29 @@ void Renderer::Impl::write_hud_saves(bool wait) {
         auto temporary=save->path;temporary+=".tmp";
         std::error_code error;
         std::filesystem::create_directories(hud_disk,error);
-        bool written=false;
+        bool created=false,written=false;
         if(!error) {
-            std::ofstream file(temporary,std::ios::binary|std::ios::trunc);
-            file.write(reinterpret_cast<const char*>(&header),sizeof(header));
-            for(unsigned y=0;y<header.height;++y)
-                file.write(static_cast<const char*>(mapped.pData)+std::size_t(y)*mapped.RowPitch,static_cast<std::streamsize>(header.width)*4);
-            written=static_cast<bool>(file);
+            std::ofstream file(temporary,std::ios::binary|std::ios::noreplace);
+            if(file) {
+                created=true;
+                file.write(reinterpret_cast<const char*>(&header),sizeof(header));
+                for(unsigned y=0;y<header.height;++y)
+                    file.write(static_cast<const char*>(mapped.pData)+std::size_t(y)*mapped.RowPitch,static_cast<std::streamsize>(header.width)*4);
+                file.close();
+                written=static_cast<bool>(file);
+            }
         }
         context->Unmap(save->staging.Get(),0);
-        if(written) std::filesystem::rename(temporary,save->path,error);
-        if(!written || error) std::filesystem::remove(temporary,error);
-        else {
+        if(written) {
+            const auto previous=std::filesystem::file_size(save->path,error);
+            std::filesystem::rename(temporary,save->path,error);
+            if(!error && previous!=std::uintmax_t(-1)) hud_disk_bytes-=std::min(previous,hud_disk_bytes);
+        }
+        if(written && !error) {
             hud_disk_bytes+=sizeof(header)+std::uintmax_t(header.width)*header.height*4;
             ++stats.hud_disk_saves;
             if(hud_disk_bytes>hud_disk_limit) prune_hud_disk(hud_disk_limit*3/4);
-        }
+        } else if(created) std::filesystem::remove(temporary,error);
         save=hud_saves.erase(save);
     }
 }
@@ -1344,10 +1361,14 @@ void Renderer::Impl::prune_hud_disk(std::uintmax_t target) {
     std::vector<std::pair<std::filesystem::file_time_type,std::filesystem::path>> files;
     std::error_code error;
     hud_disk_bytes=0;
-    for(const auto& item:std::filesystem::directory_iterator(hud_disk,error)) {
-        if(!item.is_regular_file(error) || item.path().extension()!=".hud") continue;
-        hud_disk_bytes+=item.file_size(error);
-        files.emplace_back(item.last_write_time(error),item.path());
+    for(std::filesystem::directory_iterator it(hud_disk,error),end;it!=end;it.increment(error)) {
+        if(!std::filesystem::is_regular_file(it->symlink_status(error)) || !hud_cache_file(it->path())) continue;
+        const auto size=it->file_size(error);
+        if(error) continue;
+        const auto time=it->last_write_time(error);
+        if(error) continue;
+        hud_disk_bytes+=size;
+        files.emplace_back(time,it->path());
     }
     std::ranges::sort(files);
     for(const auto& [time,path]:files) {
@@ -1388,7 +1409,7 @@ void Renderer::interface_texture(std::uint32_t id,std::uint64_t content) {
     auto& r=*impl_;
     // Only uploaded 2D images up to 1024 texels a side; rendered surfaces and
     // cube or volume textures keep their originals.
-    if(!r.hud_factor || !content || id>=r.textures.size() || r.texture_dimensions[id]!=1 || r.target_images[id]) return;
+    if(!r.hud_factor || !content || id>=r.textures.size() || !r.textures[id] || r.texture_dimensions[id]!=1 || r.target_images[id]) return;
     const auto [width,height]=r.texture_sizes[id];
     if(!width || !height || std::max(width,height)>1024) return;
     auto& texture=r.hud_textures[id];
@@ -1418,7 +1439,11 @@ void Renderer::release_texture(std::uint32_t id) {
     r.texture_bytes -= r.uploaded_bytes.at(id);
     r.uploaded_bytes.erase(id);
     r.textures[id].Reset();
+    const auto content=r.hud_textures[id].content;
     r.hud_textures[id] = {};
+    if(content && r.upscaler && r.upscaler->queued(content) &&
+       std::ranges::find(r.hud_textures,content,&Impl::HudTexture::content)==r.hud_textures.end())
+        r.upscaler->cancel(content);
     r.free_textures.push_back(id);
 }
 std::uint32_t Renderer::upload(const TextureData& texture) {
@@ -1590,7 +1615,6 @@ const Renderer::Impl::Pipeline& Renderer::Impl::pipeline_for(const RenderState& 
         D3D11_SAMPLER_DESC sampler{};
         const auto filter = state.texture_filter[i], control = state.texture_lod[i];
         const auto min = (filter >> 16) & 255, mag = (filter >> 24) & 15;
-        if (state.texture_modes[i] && (min > 6 || mag > 2)) throw std::runtime_error("Unsupported NV097 convolution filter");
         const auto min_type = min == 2 || min == 4 || min == 6 ? D3D11_FILTER_TYPE_LINEAR : D3D11_FILTER_TYPE_POINT;
         const auto mag_type = mag == 2 ? D3D11_FILTER_TYPE_LINEAR : D3D11_FILTER_TYPE_POINT;
         const auto mip_type = min >= 5 ? D3D11_FILTER_TYPE_LINEAR : D3D11_FILTER_TYPE_POINT;
@@ -1935,9 +1959,9 @@ void Renderer::Impl::draw(const RenderState& state,Bytes vertex_bytes,std::size_
     for (unsigned i = 0; i < 4; ++i) {
         const auto mode=state.texture_modes[i];
         const bool sampled=mode && mode!=4 && mode!=5;
-        if (sampled && (!state.textures[i] || state.textures[i] >= r.textures.size()))
+        if (sampled && (!state.textures[i] || state.textures[i] >= r.textures.size() || !r.textures[state.textures[i]]))
             throw std::runtime_error("Enabled texture is not uploaded");
-        if(sampled && state.textures[i]==r.current_target)
+        if(sampled && r.target_images[state.textures[i]]==r.current_image)
             throw std::runtime_error("Copy the active render target before sampling its contents");
         if(sampled && r.texture_dimensions[state.textures[i]]!=(mode==3?3U:mode==2?2U:1U))
             throw std::runtime_error("Texture resource dimension does not match its shader mode");
@@ -1970,7 +1994,7 @@ void Renderer::Impl::draw(const RenderState& state,Bytes vertex_bytes,std::size_
             stream_strides[i+1] = source.stride ? (stride + 3U) & ~3U : 0;
             total+=source.stride?vertex_count*stream_strides[i+1]:fetched[i];
         }
-        if(total>std::size_t(max_vertices)*sizeof(ProgramVertex)) throw std::runtime_error("Native vertex streams exceed upload storage");
+        if(total>vertex_capacity) throw std::runtime_error("Native vertex streams exceed upload storage");
         r.stats.vertex_bytes+=total;
         auto* destination=r.map_append(r.vertices.Get(),vertex_capacity,r.vertex_cursor,static_cast<UINT>(total),vertex_offset);
         std::memcpy(destination,&streams->current,sizeof(ProgramVertex));
@@ -2161,7 +2185,7 @@ RenderEnhancements Renderer::enhancements() const {
     return {int(r.scale), int(r.samples), int(r.anisotropy), r.fxaa, r.hud_factor != 0};
 }
 int Renderer::max_samples() const { return int(impl_->sample_limit); }
-std::string Renderer::enhancement_error() const { return impl_->enhancement_error; }
+std::string Renderer::take_enhancement_error() { return std::exchange(impl_->enhancement_error, {}); }
 void Renderer::Impl::apply_enhancements() {
     if (requested == last_request) return;
     last_request = requested;

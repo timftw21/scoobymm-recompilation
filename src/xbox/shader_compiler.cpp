@@ -129,8 +129,8 @@ void bake_shaders(const std::filesystem::path& output, std::span<const VertexPro
     }
     auto temporary = output;
     temporary += std::format(".{}.tmp",host::process_id());
+    write_text(temporary,{reinterpret_cast<const char*>(bank.data()),bank.size()});
     try {
-        write_text(temporary,{reinterpret_cast<const char*>(bank.data()),bank.size()});
         std::filesystem::rename(temporary,output);
     } catch (...) {
         std::error_code ignored;

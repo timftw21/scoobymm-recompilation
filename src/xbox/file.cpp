@@ -172,6 +172,10 @@ void write_text(const std::filesystem::path& output, std::string_view text) {
     if (!stream) throw std::runtime_error("Cannot create " + path_text(output));
     stream.write(text.data(), static_cast<std::streamsize>(text.size()));
     stream.close();
-    if (!stream) throw std::runtime_error("Could not write " + path_text(output));
+    if (!stream) {
+        std::error_code ignored;
+        std::filesystem::remove(output, ignored);
+        throw std::runtime_error("Could not write " + path_text(output));
+    }
 }
 }

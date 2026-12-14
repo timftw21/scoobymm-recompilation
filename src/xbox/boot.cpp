@@ -1,4 +1,5 @@
 #include "boot.h"
+#include "compiled_ram.h"
 #include "cpu.h"
 #include "disc.h"
 #include "guest_audio.h"
@@ -36,9 +37,16 @@ namespace {
 using Word = std::uint32_t;
 constexpr Word guest_base = 0x10000, ram_end = 0x4000000, page = 4096;
 constexpr Word kernel_base = 0x80010000, return_address = 0xFFFFFFF0;
+constexpr Word physical_base = 0x80000000, physical_first = 0x20000, write_combined_base = 0xF0000000;
 constexpr Word audio_register_page = 0xFE801000;
 constexpr Word gamepad_type = 0x00144374;
 constexpr Word gdt = kernel_base + page, shutdown_list = gdt + 64;
+constexpr Word kernel_data_address(Word ordinal) {
+    // XePublicKeyData (284 bytes) and IdexChannelObject outgrow the small slots.
+    if (ordinal == 355) return kernel_base + 14 * page;
+    if (ordinal == 357) return kernel_base + 15 * page;
+    return kernel_base + 2 * page + ordinal * 64;
+}
 constexpr Word game_main = 0x000115D0; // Direct call from the verified XAPI startup at 0x00011C44.
 constexpr Word bad_handle = 0xC0000008, bad_parameter = 0xC000000D, no_memory = 0xC0000017;
 constexpr Word name_missing = 0xC0000034, name_conflict = 0xC0000035, address_conflict = 0xC0000018;
@@ -117,6 +125,7 @@ struct ModuleInstance {
     Word base, owner;
     std::span<const LogicAbiCall> abi;
     std::span<const LogicPassedInterface> arguments;
+    std::span<const LogicHandler> handlers;
     bool contains(Word pc) const { return pc>=base && pc-base<module->code_hex.size()/2; }
 };
 struct FileTimes {
@@ -138,6 +147,7 @@ struct OpenFile {
     bool raw{};
     bool synchronous{};
     bool modified{};
+    bool delete_on_close{};
     std::vector<DirectoryItem> listing{};
     std::size_t listing_position{};
     bool listing_loaded{};
@@ -214,13 +224,15 @@ public:
                 [window] { window->settings_changed(); }, [window] { return window->renderer().max_samples(); }});
         }
         memory_.map(kernel_base, kernel_);
+        set_page_access(guest_base,ram_end-guest_base,0);
         const auto end = align_up(image.image_end, page);
         set_page_access(end, ram_end - end, Memory::inaccessible);
         for (const auto& section : image.sections()) if (!(section.flags & 2)) set_section_access(section, false);
         memory_.guard_primary_pages(blocked_pages_);
-        memory_.map(0x80020000, std::span(ram_).subspan(0x10000), 0x10000);
+        constexpr auto physical_offset = physical_first - guest_base;
+        memory_.map(physical_base + physical_first, std::span(ram_).subspan(physical_offset), physical_offset);
         // The SDK returns this write-combined alias when the movie decoder locks a surface.
-        memory_.map(0xF0000000 + guest_base, ram_, 0);
+        memory_.map(write_combined_base + guest_base, ram_, 0);
         memory_.map_io(audio_register_page, page, nullptr,
             [](void*, Word offset, unsigned width) -> Word { throw DeviceStop{audio_register_page + offset, width, false}; },
             [](void*, Word offset, unsigned width, Word) { throw DeviceStop{audio_register_page + offset, width, true}; });
@@ -264,7 +276,7 @@ public:
                     if (engine >= guest_base && engine <= ram_end - updates_offset - sizeof(Word)) {
                         counters.engine = engine;
                         counters.engine_seconds = std::bit_cast<float>(memory_.load<Word>(engine + 0x27C));
-                        std::memcpy(&counters.engine_updates, ram_.data() + engine - guest_base + updates_offset,
+                        std::memcpy(&counters.engine_updates, ram_.data() + (engine - guest_base) + updates_offset,
                                     sizeof(counters.engine_updates));
                     }
                 });
@@ -273,6 +285,7 @@ public:
     }
 
     int run(std::ostream& output = std::cout) {
+        CompiledRam::Scope ram_scope(compiled_ram_);
         const bool converted = !host::thread_is_fiber();
         scheduler_ = converted ? host::convert_thread_to_fiber() : host::current_fiber();
         if (!scheduler_) throw std::runtime_error("Cannot start the native guest scheduler");
@@ -330,9 +343,12 @@ public:
             if (!reason.empty()) reason += ". ";
             reason += "The requested frame was never captured";
         }
+        const bool success = status == "returned" || status == "breakpoint" || status == "closed" || status == "frame_limit";
+        const bool missing_capture = unfinished || graphics_.capture_pending();
+        if (success && missing_capture) status = "capture_failed";
         report(output, status, reason, boot_thread);
-        if (unfinished || graphics_.capture_pending()) return 3;
-        return status == "returned" || status == "breakpoint" || status == "closed" || status == "frame_limit" ? 0 : status == "budget" ? 4 : 3;
+        if (missing_capture) return 3;
+        return success ? 0 : status == "budget" ? 4 : 3;
     }
 
     std::vector<VertexProgram> material_programs() {
@@ -399,6 +415,7 @@ private:
     Disc* disc_;
     std::vector<std::byte> ram_, kernel_;
     Memory memory_;
+    CompiledRam compiled_ram_{memory_};
     Word arena_start_, stack_bottom_;
     std::map<Word, Word> allocations_;
     std::set<Word> virtual_allocations_;
@@ -518,7 +535,7 @@ private:
         memory_.store<Word>(shutdown_list, shutdown_list);
         memory_.store<Word>(shutdown_list + 4, shutdown_list);
         for (const auto& import : image_.imports()) {
-            const Word address = kernel_data_export(import.ordinal) ? kernel_base + 2 * page + import.ordinal * 64 :
+            const Word address = kernel_data_export(import.ordinal) ? kernel_data_address(import.ordinal) :
                                                                      kernel_call_address(import.ordinal);
             memory_.store(import.address, address);
             if (import.ordinal == 323) {
@@ -532,6 +549,11 @@ private:
                 memory_.store<std::uint16_t>(address + 2, sizeof(name));
                 memory_.store<Word>(address + 4, address + 8);
                 std::memcpy(memory_.access(address + 8, sizeof(name)), name, sizeof(name));
+            } else if (import.ordinal == 357) {
+                // The idle IDE queue's DeviceListHead points to itself (0x000C631C).
+                const Word head = address + 0x28;
+                memory_.store(head, head);
+                memory_.store(head + 4, head);
             } else if (import.ordinal == 356) memory_.store<Word>(address, 6);
             else if (import.ordinal == 40) memory_.store(address, cache_partitions);
         }
@@ -724,6 +746,12 @@ private:
     void set_page_access(Word base, Word size, std::uint8_t restrictions) {
         const auto offset = base - guest_base;
         std::fill_n(blocked_pages_.begin() + offset / page, size / page, restrictions);
+        const auto bytes = std::span(ram_).subspan(offset, size);
+        compiled_ram_.map(base, bytes, !restrictions);
+        compiled_ram_.map(write_combined_base + base, bytes, !restrictions);
+        // The kernel occupies the first part of the physical mapping.
+        const auto first = std::max(base, physical_first);
+        if (first < base + size) compiled_ram_.map(physical_base + first, bytes.subspan(first - base), !restrictions);
     }
 
     void set_section_access(const Section& section, bool resident) {
@@ -770,7 +798,9 @@ private:
     bool input_api(PlatformApi api, Cpu& cpu);
     NativeFunction resolve_module(Cpu& cpu, Word caller);
     std::uint64_t due_time(std::uint64_t raw) const {
-        return interrupt_time() + ((raw >> 63) ? 0 - raw : raw > system_time() ? raw - system_time() : 0);
+        const auto now = interrupt_time();
+        if (raw >> 63) return now + (0 - raw);
+        return raw > epoch_ + now ? raw - epoch_ : now;
     }
     template<class Signaled>
     Word wait(Cpu& cpu, Word timeout, Signaled signaled, std::uint64_t next_signal = UINT64_MAX) {
@@ -789,7 +819,7 @@ private:
     void dispatch_dpcs(Thread& thread);
     void update_clock() {
         graphics_.advance_display(interrupt_time());
-        memory_.store<Word>(kernel_base + 2 * page + 156 * 64, static_cast<Word>(interrupt_time() / 10000));
+        memory_.store<Word>(kernel_data_address(156), static_cast<Word>(interrupt_time() / 10000));
         for (auto it = timers_.begin(); it != timers_.end();) {
             if (it->second.due > interrupt_time()) {
                 ++it;
@@ -1168,6 +1198,16 @@ NativeFunction OfflineBoot::resolve_module(Cpu& cpu, Word caller) {
             const auto& found=*std::prev(std::ranges::upper_bound(modules_,pc,{},&ModuleInstance::base));
             return found.contains(pc) ? &found : nullptr;
         };
+        if (logic_setter(caller)) {
+            const auto* target=instance_at(address);
+            const auto receiver=cpu.registers[esi];
+            if (!target || (caller==logic_message_call && memory_.load<Word>(receiver+0x0c)!=target->owner) ||
+                memory_.load<Word>(target->owner+text_field)!=target->base ||
+                !std::ranges::any_of(target->handlers,[&](const LogicHandler& h) {
+                    return h.site==caller && h.offset==address-target->base;
+                }))
+                throw NativeBoundary(caller,"No matching logic callback registration for " + hex32(address));
+        }
         if (const auto* source=instance_at(caller)) {
             const auto offset=caller-source->base;
             const auto rules=source->abi;
@@ -1324,7 +1364,8 @@ NativeFunction OfflineBoot::resolve_module(Cpu& cpu, Word caller) {
         });
         const auto rules=policy==compiled_logic_abi.end()?std::span<const LogicAbiCall>{}:policy->calls;
         const auto arguments=policy==compiled_logic_abi.end()?std::span<const LogicPassedInterface>{}:policy->arguments;
-        return active(*modules_.insert(pos,{&module,base,owner,rules,arguments}));
+        const auto handlers=policy==compiled_logic_abi.end()?std::span<const LogicHandler>{}:policy->handlers;
+        return active(*modules_.insert(pos,{&module,base,owner,rules,arguments,handlers}));
     }
     if (!mismatch.empty()) throw NativeBoundary(address, std::move(mismatch));
     return nullptr;
@@ -1371,6 +1412,8 @@ Word OfflineBoot::open_file(Cpu& cpu, bool create) {
     }
     OpenFile file{path, {}, access, share};
     file.synchronous = (options & 0x30) != 0;
+    file.delete_on_close = (options & 0x1000) != 0;
+    if (file.delete_on_close && !(access & delete_access)) return bad_parameter;
     Word information = 1;
     if (path == cdrom || (path.starts_with(cdrom) && path[cdrom.size()] == '\\')) {
         if (!disc_) return no_disc;
@@ -1399,29 +1442,40 @@ Word OfflineBoot::open_file(Cpu& cpu, bool create) {
     } else if (path.starts_with(disk_prefix) && path.size() == disk_prefix.size() + 1 &&
                !path.ends_with('1') && scratch_files_.contains(path)) {
         file.raw = true;
+        if (file.delete_on_close) return access_denied;
         if (options & 1) {
             const auto& data = scratch_files_.at(path);
             if (data.size() < 16 || u32(data, 0) != 0x58544146U) return 0xC000014F;
             file.directory = true;
         }
     } else if (path == disk || (path.starts_with(disk) && path[disk.size()] == '\\')) {
-        if (directories_.contains(path) || scratch_files_.contains(path)) {
+        if (file.delete_on_close && path == disk) return access_denied;
+        const bool exists = directories_.contains(path) || scratch_files_.contains(path);
+        const bool overwrite = disposition == 0 || disposition == 4 || disposition == 5;
+        if (exists) {
             if (disposition == 2) return name_conflict;
-            if (disposition == 0 || disposition == 4 || disposition == 5) {
+            if (overwrite) {
                 if (directories_.contains(path)) return 0xC00000BA;
                 if (options & 1) return 0xC0000103;
                 if (!(access & (disposition == 0 ? delete_access : write_data))) return access_denied;
-                scratch_files_.at(path).clear();
-                file_reservations_.erase(path);
-                file_written(file);
-                information = disposition == 0 ? 0 : 3;
             }
         } else {
             if (disposition == 1 || disposition == 4) return name_missing;
             const auto parent = path.substr(0, path.rfind('\\'));
             if (pending_deletions_.contains(parent)) return delete_pending;
             if (!directories_.contains(parent)) return 0xC000003A;
-            if (data_volume_used(path, (options & 1) != 0) > cache_capacity) return 0xC000007F;
+        }
+        // AllocationSize reserves clusters only on creation or replacement.
+        // Validate capacity before truncating an existing file.
+        Word allocation = 0;
+        if (create && (!exists || overwrite) && !(options & 1) && arg(4)) {
+            const auto requested = memory_.load<std::uint64_t>(arg(4));
+            if (requested > INT64_MAX) return bad_parameter;
+            if (requested > file_limit) return 0xC000007F;
+            allocation = align_up(static_cast<Word>(requested), disk_cluster);
+        }
+        if (!exists) {
+            if (data_volume_used(path, (options & 1) != 0) + allocation > cache_capacity) return 0xC000007F;
             if (options & 1) directories_.insert(path);
             else scratch_files_.try_emplace(path);
             const auto now = system_time();
@@ -1429,7 +1483,14 @@ Word OfflineBoot::open_file(Cpu& cpu, bool create) {
             storage_changed(path);
             file.modified = true;
             information = 2;
+        } else if (overwrite) {
+            if (!can_allocate(path, allocation)) return 0xC000007F;
+            scratch_files_.at(path).clear();
+            file_reservations_.erase(path);
+            file_written(file);
+            information = disposition == 0 ? 0 : 3;
         }
+        if (allocation) file_reservations_.insert_or_assign(path, allocation);
         file.directory = directories_.contains(path);
     } else if (path.starts_with(disk_prefix) && path.size() > disk_prefix.size() + 1 &&
                path[disk_prefix.size() + 1] == '\\' &&
@@ -1654,6 +1715,7 @@ void OfflineBoot::service(unsigned ordinal, Cpu& cpu) {
     case 258: throw ThreadExit{arg(0)};
     case 187: { // NtClose
         if (const auto file = files_.find(arg(0)); file != files_.end()) {
+            if (file->second.delete_on_close) set_file_disposition(file->second, true);
             const bool modified = file->second.modified;
             auto path = std::move(file->second.path);
             files_.erase(file);
@@ -2044,7 +2106,7 @@ void OfflineBoot::service(unsigned ordinal, Cpu& cpu) {
                 else if (*offset > limit || arg(6) > limit - *offset ||
                          (arg(6) && !opened.raw && !can_allocate(opened.path, static_cast<Word>(*offset + arg(6)))))
                     result = 0xC000007F; // STATUS_DISK_FULL
-                if (!result && arg(6)) {
+                else if (arg(6)) {
                     bytes = arg(6);
                     const auto input = memory_.read_access(arg(5), bytes);
                     if (*offset + bytes > data.size()) data.resize(static_cast<std::size_t>(*offset + bytes));
@@ -2236,9 +2298,10 @@ void OfflineBoot::service(unsigned ordinal, Cpu& cpu) {
             memory_.store(address + 12, address + 8);
             memory_.store<Word>(address + 16, UINT32_MAX);
         } else {
-            if (ordinal == 277) wait(cpu, 0, [&] {
+            // The scheduler checks wake predicates before switching current_.
+            if (ordinal == 277) wait(cpu, 0, [this, address, waiter = current_->object] {
                 const auto owner = memory_.load<Word>(address + 24);
-                return !owner || owner == current_->object;
+                return !owner || owner == waiter;
             });
             const auto owner = memory_.load<Word>(address + 24);
             const auto recursion = memory_.load<Word>(address + 20);
@@ -2423,7 +2486,7 @@ int play_game(PlayOptions& options, std::ostream& report) {
 
 int boot_command(int argc, char* argv[]) {
     try {
-        if (argc < 4) throw std::runtime_error("Usage: native-recompiler boot DEFAULT.xbe CHECKPOINT_BUDGET [STOP_ADDRESS] [--disc XISO] [--audio] [--frame PNG] [--frame-index N] [--start-at-scanout N] [--shader-cache DIR]");
+        if (argc < 4) throw std::runtime_error("Usage: native-recompiler boot DEFAULT.xbe CHECKPOINT_BUDGET [STOP_ADDRESS] [--disc XISO] [--language en|fr|de] [--audio] [--frame PNG] [--frame-index N] [--start-at-scanout N] [--shader-cache DIR]");
         const auto budget = analysis_map::number(argv[3]);
         int next = 4;
         const auto breakpoint = argc > next && !std::string_view(argv[next]).starts_with("--") ?
@@ -2432,7 +2495,7 @@ int boot_command(int argc, char* argv[]) {
         Xbe image(argv[2]);
         std::optional<Disc> disc;
         bool audio_output = false;
-        Word language = 1;
+        std::optional<Word> language;
         std::filesystem::path capture;
         std::filesystem::path shader_cache;
         InputScript input;
@@ -2442,7 +2505,7 @@ int boot_command(int argc, char* argv[]) {
             if (option == "--disc" && !disc && next < argc) {
                 disc.emplace(argv[next++]);
                 if (disc->executable_sha256() != image.sha256) throw std::runtime_error("XISO executable differs from the verified XBE");
-            } else if (option == "--language" && next < argc) {
+            } else if (option == "--language" && !language && next < argc) {
                 language = xbox_language(argv[next++]);
             } else if (option == "--audio" && !audio_output) {
                 audio_output = true;
@@ -2468,7 +2531,7 @@ int boot_command(int argc, char* argv[]) {
         if (capture_index && capture.empty()) throw std::runtime_error("Frame index requires --frame");
         use_shader_cache(std::move(shader_cache));
         return OfflineBoot(image, disc ? &*disc : nullptr, budget, breakpoint, audio_output,
-                           std::move(capture), capture_index ? capture_index : 1, std::move(input), nullptr,0,{},nullptr,language).run();
+                           std::move(capture), capture_index ? capture_index : 1, std::move(input), nullptr,0,{},nullptr,language.value_or(1)).run();
     } catch (const std::exception& error) {
         std::cerr << error.what() << '\n';
         return 1;

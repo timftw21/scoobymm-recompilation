@@ -47,10 +47,12 @@ struct LogicPassedInterface {
     std::uint32_t return_site, argument, cell;
     const LogicInterface* definition;
 };
+struct LogicHandler { std::uint32_t site, offset; };
 struct LogicAbiModule {
     const CompiledModule* object;
     std::span<const LogicAbiCall> calls;
     std::span<const LogicPassedInterface> arguments;
+    std::span<const LogicHandler> handlers{};
 };
 extern const std::span<const LogicAbiModule> compiled_logic_abi;
 struct LogicProvider { const CompiledModule* object; std::uint32_t offset; };
@@ -59,6 +61,16 @@ extern const std::span<const LogicNamedMethod> compiled_named_methods;
 extern const std::span<const LogicProvider> compiled_descriptor_callbacks;
 extern const std::span<const std::span<const LogicProvider>> compiled_registered_callbacks;
 inline constexpr std::uint32_t logic_engine_api = 0x01ef5718;
+inline constexpr std::uint32_t logic_update_call=0x3D5A6, logic_indexed_call=0x3D723;
+inline constexpr std::uint32_t logic_message_call=0x3D67C, logic_enter_call=0x228EA, logic_leave_call=0x22925;
+constexpr std::uint32_t logic_setter(std::uint32_t site) {
+    switch (site) {
+    case logic_message_call: return 0x480E0;
+    case logic_enter_call: return 0x73E50;
+    case logic_leave_call: return 0x73E60;
+    default: return 0;
+    }
+}
 // EF_LOGIC_CODE stores the COFF exports at these fields after matching their names.
 inline constexpr std::uint32_t logic_register_call = 0x3A6B5, logic_constructor_call = 0x3D42F,
                                logic_destructor_call = 0x3D4EE;

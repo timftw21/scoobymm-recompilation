@@ -14,7 +14,7 @@ mkdir -p -- "$SCOOBYMM_DATA_DIR/logs"
 # only: anything already set wins. Quiet logs, kept with the game's own logs.
 export DXVK_LOG_LEVEL="${DXVK_LOG_LEVEL:-warn}"
 export DXVK_LOG_PATH="${DXVK_LOG_PATH:-$SCOOBYMM_DATA_DIR/logs}"
-# DXVK 3.2 names its shader cache from the program's file name alone (its
+# DXVK names its shader cache from the program's file name alone (its
 # getDefaultFilePaths stops at the last slash), so the name stays the same
 # across AppImage mounts. Keep it in a folder of the game's own; it holds one
 # entry per shader the game creates, so it stays bounded.

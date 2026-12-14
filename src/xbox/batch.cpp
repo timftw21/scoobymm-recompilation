@@ -7,6 +7,7 @@
 #include "boot_recovery.h"
 #include "disc.h"
 #include "platform_bindings.h"
+#include "xbe_callbacks.h"
 #include "../analysis_map.h"
 
 #include <algorithm>
@@ -54,6 +55,7 @@ struct Unit {
     std::vector<Site> sites, bindings;
     bool lowered{}, closed{};
     bool recovered{}, recovered_from_static_flow{};
+    unsigned volatile_writes{};
     std::string_view platform;
     std::map<Word, std::string_view> platform_alternates;
 };
@@ -757,6 +759,8 @@ GeneratedModules generate_modules(const Path& disc, const Xbe& image, const Deco
     std::size_t conditional_calls=0, passed_arguments=0;
     std::size_t unreferenced_calls=0, descriptor_methods=0, object_interfaces=0;
     std::size_t count = 0, registry_size = 0, unresolved_calls = 0, fixed_calls = 0, abi_modules = 0, abi_calls = 0;
+    constexpr std::array handler_sites{logic_message_call,logic_enter_call,logic_leave_call};
+    std::set<Word> registered_sites;
     std::ofstream unresolved, argument_evidence, descriptor_evidence, field_evidence;
     std::map<std::string,std::set<Word>> descriptor_ids;
     constexpr std::string_view generic_fx="6FB36D1D87BA407457FADE9EF620E48CE7EEA9E74BB03C08835F0F69F0807DAE";
@@ -1330,6 +1334,25 @@ GeneratedModules generate_modules(const Path& disc, const Xbe& image, const Deco
             }
             if (!bound.empty()) rules[site.pc]=std::move(bound);
         }
+        // The message and scene hooks install argument zero. Retain the
+        // originating COFF object and the specific consumer of each field.
+        std::set<std::pair<Word,Word>> handlers;
+        for (const auto& [fn,flow]:sources) for (const auto& call:flow.calls) {
+            const auto it=rules.find(call.site);
+            if (call.direct || it==rules.end()) continue;
+            for (const auto site:handler_sites) {
+                if (!std::ranges::any_of(it->second,[&](const LogicAbiCall& r){return r.target==logic_setter(site);})) continue;
+                const auto arg=call.first_argument;
+                if (arg.kind==PointerSource::constant && !arg.base) continue;
+                if (arg.kind!=PointerSource::relocated || !module.functions.contains(arg.base))
+                    throw std::runtime_error(std::format("Unknown logic handler in {} at {} ({} {})",
+                        entry.name,hex32(call.site),source_name(arg.kind),hex32(arg.base)));
+                handlers.emplace(site,arg.base);
+                registered_sites.insert(site);
+            }
+        }
+        for (auto [site,handler]:handlers)
+            exports<<hex32(site)<<'\t'<<entry.hash<<"\tcallback-"<<hex32(logic_setter(site))<<'\t'<<hex32(handler)<<'\n';
         // Conditional checks are kept in the unresolved inventory until every
         // incoming edge is known. At runtime a verified caller can establish
         // the table type for this particular invocation of a callback.
@@ -1445,7 +1468,14 @@ GeneratedModules generate_modules(const Path& disc, const Xbe& image, const Deco
                     abi_tables<<std::format("    {{{},{},{},&iface_{}}},\n",key.first,key.second,cell,getters.at(cell));
                 abi_tables<<"};\n";
             }
-            abi_index<<std::format("    {{&{}_{}, {}, {}}},\n",ns,module.exports.front().second,checks,arguments);
+            std::string messages="{}";
+            if (!handlers.empty()) {
+                messages="messages_"+std::to_string(abi_modules);
+                abi_tables<<"constexpr LogicHandler "<<messages<<"[]{";
+                for (auto [site,offset]:handlers) abi_tables<<'{'<<site<<','<<offset<<"},";
+                abi_tables<<"};\n";
+            }
+            abi_index<<std::format("    {{&{}_{}, {}, {}, {}}},\n",ns,module.exports.front().second,checks,arguments,messages);
             ++abi_modules;
         }
         output << "constexpr CompiledFunction functions[] = {\n";
@@ -1492,6 +1522,9 @@ GeneratedModules generate_modules(const Path& disc, const Xbe& image, const Deco
                 << ",\"entry_offset\":" << json(hex32(module.exports.front().first)) << '}';
         ++count;
     }
+    if (media) for (const auto site:handler_sites)
+        if (!registered_sites.contains(site))
+            throw std::runtime_error("No disc callback registration for "+hex32(site));
     std::map<ReceiverKey,std::set<std::string>> receivers;
     if (media) receivers=descriptor_receivers(*media,inventory,descriptor_ids,staging);
     // Check evidence that spans objects. A failed check returns the site to the open inventory.
@@ -1604,6 +1637,8 @@ struct Program {
     std::map<Word, Word> alternate_owners;
     std::map<Word, std::set<Word>> slot_targets;
     std::map<Word, Word> indexed_jumps;
+    std::map<Word, Word> callback_operands;
+    std::map<Word,std::set<Word>> exception_targets;
     std::map<Word,std::set<Word>> callers;
     std::set<Word> branch_targets, file_pointers;
     std::vector<Word> starts;
@@ -1698,6 +1733,36 @@ struct Program {
         }
     }
 
+    std::pair<Word,Word> registration_argument(Word call,Word argument,CodeCache& code,const Decoder& decoder) const {
+        const Word owner=map.containing(call)->entry;
+        auto it=std::ranges::lower_bound(starts,call);
+        auto pc=call;
+        while (it!=starts.begin() && !branch_targets.contains(pc) && !callable_owner(pc)) {
+            const auto address=*--it;
+            if (!local(address,owner)) break;
+            const auto ins=decoder.decode(address,code.window(address,15));
+            if (address+ins.decoded.length!=pc || !falls_through(ins)) break;
+            pc=address;
+            if (ins.decoded.mnemonic==ZYDIS_MNEMONIC_PUSH && ins.decoded.operand_width==32) {
+                if (!argument) {
+                    const auto& op=ins.operands[0];
+                    if (op.type!=ZYDIS_OPERAND_TYPE_IMMEDIATE) break;
+                    return {pc,static_cast<Word>(op.imm.value.u)};
+                }
+                --argument;
+            } else if (ins.decoded.meta.category==ZYDIS_CATEGORY_CALL) {
+                if (ins.target()!=0x2b590) break; // no-argument registry getter
+            } else for (const auto& op:std::span(ins.operands).first(ins.decoded.operand_count)) {
+                if (!(op.actions & ZYDIS_OPERAND_ACTION_MASK_WRITE)) continue;
+                if ((op.type==ZYDIS_OPERAND_TYPE_REGISTER && op.reg.value==ZYDIS_REGISTER_ESP) ||
+                    (op.type==ZYDIS_OPERAND_TYPE_MEMORY && op.mem.base==ZYDIS_REGISTER_ESP &&
+                     (op.mem.index!=ZYDIS_REGISTER_NONE || op.mem.disp.value==4*argument)))
+                    throw std::runtime_error("Overwritten registration argument at "+hex32(pc));
+            }
+        }
+        throw std::runtime_error("Unverified registration argument near "+hex32(pc));
+    }
+
     std::map<Word,Word> callback_callers(Word entry,Word argument,CodeCache& code,const Decoder& decoder) const {
         const auto sites=callers.find(entry);
         if (sites==callers.end() || file_pointers.contains(entry) || branch_targets.contains(entry) ||
@@ -1768,7 +1833,75 @@ private:
                 throw std::runtime_error("Invalid allocator callback field at "+hex32(pc));
             assignments[*slot].insert(static_cast<Word>(from.operands[1].imm.value.u));
         }
+        for (const auto& rule:xbe_callbacks) {
+            for (Word pc:rule.producers) callback_operands.emplace(pc,0);
+            for (const auto& range:rule.words) {
+                for (Word cell=range.begin;cell<(range.end ? range.end : range.begin+4);cell+=4) {
+                    const auto value=image.initial_word(cell);
+                    if (value && file_backed_code(image,*value)) pending.push_back({*value,*value,true});
+                }
+            }
+        }
         const auto follow = [&](const Instruction& instruction, Word owner) {
+            const auto target=instruction.target();
+            // A leaf getter can leave the caller's table in a volatile
+            // register. A call or any exit to another function loses it.
+            auto& writes=units.at(owner).volatile_writes;
+            const auto flow=instruction.decoded.meta.category;
+            if (flow==ZYDIS_CATEGORY_CALL || ((flow==ZYDIS_CATEGORY_UNCOND_BR || flow==ZYDIS_CATEGORY_COND_BR) &&
+                (!target || !local(*target,owner))) ||
+                (falls_through(instruction) && !local(instruction.address+instruction.decoded.length,owner))) writes=7;
+            for (const auto& op:std::span(instruction.operands).first(instruction.decoded.operand_count)) {
+                if (op.type!=ZYDIS_OPERAND_TYPE_REGISTER || !(op.actions & ZYDIS_OPERAND_ACTION_MASK_WRITE)) continue;
+                const auto reg=ZydisRegisterGetLargestEnclosing(ZYDIS_MACHINE_MODE_LEGACY_32,op.reg.value);
+                if (reg>=ZYDIS_REGISTER_EAX && reg<=ZYDIS_REGISTER_EDX) writes|=1u<<(reg-ZYDIS_REGISTER_EAX);
+            }
+            if (target==0xbace6 || target==0xbb4b4) {
+                // MSVC emits MOV EAX,FuncInfo / JMP __CxxFrameHandler or
+                // PUSH scope_table / CALL _SEH_prolog.
+                const auto pc=instruction.address-5;
+                const auto source=decoder.decode(pc,code.read(pc,5));
+                const bool cpp=*target==0xbace6;
+                const auto& op=source.operands[cpp ? 1 : 0];
+                if (!mapped(pc) || source.decoded.length!=5 || op.type!=ZYDIS_OPERAND_TYPE_IMMEDIATE ||
+                    (cpp ? source.decoded.mnemonic!=ZYDIS_MNEMONIC_MOV || source.operands[0].reg.value!=ZYDIS_REGISTER_EAX
+                         : source.decoded.mnemonic!=ZYDIS_MNEMONIC_PUSH))
+                    throw std::runtime_error("Unverified exception table reference at "+hex32(pc));
+                const auto table=static_cast<Word>(op.imm.value.u);
+                const auto add=[&](Word site,Word handler) {
+                    if (!handler) return;
+                    if (!file_backed_code(image,handler)) throw std::runtime_error("Invalid handler at "+hex32(table));
+                    if (exception_targets[site].insert(handler).second) pending.push_back({handler,handler,true});
+                };
+                if (cpp) {
+                    const Word states=image.data_word(table+4), unwind=image.data_word(table+8);
+                    if (image.data_word(table)!=0x19930520 || states>256 || image.data_word(table+12))
+                        throw std::runtime_error("Unsupported C++ exception map at "+hex32(table));
+                    for (Word i=0;i<states;++i) add(0xbf435,image.data_word(unwind+8*i+4));
+                } else {
+                    // Entries are {enclosing level, filter, handler}. The
+                    // four nested scopes in this image have multiple levels.
+                    const Word count=table==0x14c4f0 ? 3 :
+                        table==0x1550f8 || table==0x1551b8 || table==0x1551e0 ? 2 : 1;
+                    for (Word i=0;i<count;++i) {
+                        const Word record=table+12*i, level=image.data_word(record);
+                        if (level!=UINT32_MAX && level>=i) throw std::runtime_error("Invalid SEH level at "+hex32(record));
+                        const auto filter=image.data_word(record+4);
+                        if (filter) add(0xbfb8f,filter);
+                        add(filter ? 0xbfbcb : 0xbb056,image.data_word(record+8));
+                    }
+                }
+            }
+            if (const auto it=callback_operands.find(instruction.address);it!=callback_operands.end()) {
+                const auto mnemonic=instruction.decoded.mnemonic;
+                const auto& op=instruction.operands[mnemonic==ZYDIS_MNEMONIC_PUSH ? 0 : 1];
+                if ((mnemonic!=ZYDIS_MNEMONIC_MOV && mnemonic!=ZYDIS_MNEMONIC_PUSH) ||
+                    op.type!=ZYDIS_OPERAND_TYPE_IMMEDIATE || op.size!=32 || op.imm.is_relative ||
+                    !file_backed_code(image,static_cast<Word>(op.imm.value.u)))
+                    throw std::runtime_error("Invalid callback producer at " + hex32(instruction.address));
+                it->second=static_cast<Word>(op.imm.value.u);
+                pending.push_back({it->second,owner,true});
+            }
             const auto category = instruction.decoded.meta.category;
             if (category == ZYDIS_CATEGORY_CALL || category == ZYDIS_CATEGORY_COND_BR || category == ZYDIS_CATEGORY_UNCOND_BR) {
                 if (const auto target=instruction.target()) {
@@ -1819,6 +1952,7 @@ private:
         std::size_t added = 0;
         std::set<Word> rejected;
         std::set<Word> guarded_tables;
+        std::set<Word> registered;
         for (std::size_t i = 0;; ++i) {
             if (i == pending.size()) {
                 for (const auto slot : slots) {
@@ -1842,6 +1976,15 @@ private:
                     guarded_tables.insert(site);
                     for (const auto target : targets) {
                         if (!local(target, owner)) pending.push_back({target, owner, false});
+                    }
+                }
+                if (i==pending.size()) for (const auto& rule:xbe_callbacks) for (const auto& reg:rule.registrations) {
+                    for (const auto call:callers.at(reg.routine)) {
+                        const auto owner=map.containing(call)->entry;
+                        if (reg.owner && reg.owner!=owner) continue;
+                        const auto [pc,value]=registration_argument(call,reg.argument,code,decoder);
+                        if (value && registered.insert(pc).second && file_backed_code(image,value))
+                            pending.push_back({value,owner,true});
                     }
                 }
                 if (i == pending.size()) break;
@@ -2217,7 +2360,7 @@ struct TableValue {
 };
 // A fixed routine comes from an immediate or a read-only XBE word. It survives
 // a CALL only in EBX, EBP, ESI or EDI, which the title's callees preserve.
-std::map<Word,std::array<TableValue,8>> table_registers(const Function& function,
+std::map<Word,std::array<TableValue,8>> table_registers(const Function& function, const Program& program,
         const std::function<std::optional<Word>(Word)>& routine, const std::function<std::optional<Word>(Word)>& read_only) {
     using State=std::array<TableValue,8>;
     const auto index=[](ZydisRegister reg) {
@@ -2258,6 +2401,11 @@ std::map<Word,std::array<TableValue,8>> table_registers(const Function& function
                 if (const auto target=read_only(static_cast<Word>(src.mem.disp.value))) result={TableValue::routine,*target};
                 else result={TableValue::global,static_cast<Word>(src.mem.disp.value)};
             } else if (src.type==ZYDIS_OPERAND_TYPE_MEMORY && src.size==32 && src.mem.index==ZYDIS_REGISTER_NONE &&
+                       src.mem.base==ZYDIS_REGISTER_EBP && src.mem.segment==ZYDIS_REGISTER_SS &&
+                       !src.mem.disp.value && !ins.relocated_displacement) {
+                // In frame-pointer-omitted code EBP is also a saved object register.
+                result={TableValue::first_word};
+            } else if (src.type==ZYDIS_OPERAND_TYPE_MEMORY && src.size==32 && src.mem.index==ZYDIS_REGISTER_NONE &&
                      src.mem.segment==ZYDIS_REGISTER_DS && index(src.mem.base)>=0 && src.mem.base!=ZYDIS_REGISTER_ESP &&
                      src.mem.base!=ZYDIS_REGISTER_EBP && !ins.relocated_displacement) {
                 const auto base=state[index(src.mem.base)];
@@ -2291,8 +2439,12 @@ std::map<Word,std::array<TableValue,8>> table_registers(const Function& function
             if (op.type==ZYDIS_OPERAND_TYPE_REGISTER && (op.actions & ZYDIS_OPERAND_ACTION_MASK_WRITE) && index(op.reg.value)>=0)
                 state[index(op.reg.value)]={};
         if (ins.decoded.meta.category==ZYDIS_CATEGORY_CALL) {
-            state[0]=state[1]=state[2]={};
-            if (const auto to=ins.target()) state[0]={TableValue::result,*to};
+            const auto to=ins.target();
+            const auto callee=to ? program.units.find(*to) : program.units.end();
+            state[0]=to ? TableValue{TableValue::result,*to} : TableValue{};
+            for (unsigned reg:{1u,2u})
+                if (state[reg].kind!=TableValue::first_word || callee==program.units.end() ||
+                    !callee->second.platform.empty() || (callee->second.volatile_writes & (1u<<reg))) state[reg]={};
         }
         if (result.kind!=TableValue::unknown) state[index(dst.reg.value)]=result;
         const Word next=pc+ins.decoded.length;
@@ -2308,7 +2460,7 @@ std::map<Word,std::array<TableValue,8>> table_registers(const Function& function
 // Table values for an XBE function. Immediates name compiled routines; a
 // kernel import or a read-only word holds the same routine for the whole run.
 std::map<Word,std::array<TableValue,8>> xbe_registers(const Function& function, const Program& program, Xbe& image) {
-    return table_registers(function,[&](Word value) -> std::optional<Word> {
+    return table_registers(function,program,[&](Word value) -> std::optional<Word> {
         return program.callable_owner(value) ? std::optional<Word>(value) : std::nullopt;
     },[&](Word slot) -> std::optional<Word> {
         if (const auto* import=image.kernel_import(slot))
@@ -2319,6 +2471,62 @@ std::map<Word,std::array<TableValue,8>> xbe_registers(const Function& function, 
         const auto word=constant ? image.initial_word(slot) : std::nullopt;
         return word && program.callable_owner(*word) ? word : std::nullopt;
     });
+}
+
+// A secondary base has its own table. Match MOV T,[address] with the LEA
+// (or ADD) that passes that exact address as this in ECX. Stay in one basic
+// block and invalidate expressions whenever an input register changes.
+bool secondary_table(const Function& function, Word pc, ZydisRegister table) {
+    std::set<Word> starts{function.entry};
+    starts.insert(function.alternate_entries.begin(),function.alternate_entries.end());
+    for (const auto& [address,ins]:function.instructions) {
+        if (const auto to=ins.target()) starts.insert(*to);
+        starts.insert(ins.jump_targets.begin(),ins.jump_targets.end());
+    }
+    auto receiver=ZYDIS_REGISTER_ECX;
+    ZydisRegister base=ZYDIS_REGISTER_NONE,index=ZYDIS_REGISTER_NONE;
+    int scale=0;
+    Word offset=0;
+    auto cursor=function.instructions.find(pc);
+    while (cursor!=function.instructions.begin() && !starts.contains(cursor->first)) {
+        const auto next=cursor->first;
+        const auto& ins=(--cursor)->second;
+        if (ins.address+ins.decoded.length!=next || !falls_through(ins) ||
+            ins.decoded.meta.category==ZYDIS_CATEGORY_CALL || ins.relocated_displacement) break;
+        const auto& dst=ins.operands[0];
+        const auto& src=ins.operands[1];
+        const auto reg=dst.type==ZYDIS_OPERAND_TYPE_REGISTER && dst.size==32 ? dst.reg.value : ZYDIS_REGISTER_NONE;
+        if (reg==table && ins.decoded.mnemonic==ZYDIS_MNEMONIC_MOV && src.type==ZYDIS_OPERAND_TYPE_MEMORY)
+            return base!=ZYDIS_REGISTER_NONE && base!=ZYDIS_REGISTER_ESP && src.mem.base==base &&
+                   src.mem.index==index && src.mem.scale==scale && static_cast<Word>(src.mem.disp.value)==offset &&
+                   (src.mem.segment==ZYDIS_REGISTER_DS || src.mem.segment==ZYDIS_REGISTER_SS);
+        if (base==ZYDIS_REGISTER_NONE && reg==receiver && reg!=table) {
+            if (ins.decoded.mnemonic==ZYDIS_MNEMONIC_MOV && src.type==ZYDIS_OPERAND_TYPE_REGISTER) {
+                receiver=src.reg.value;
+                continue;
+            }
+            if (ins.decoded.mnemonic==ZYDIS_MNEMONIC_LEA && src.mem.base!=ZYDIS_REGISTER_NONE) {
+                base=src.mem.base;
+                index=src.mem.index;
+                scale=src.mem.scale;
+                offset=static_cast<Word>(src.mem.disp.value);
+                continue;
+            }
+            if (ins.decoded.mnemonic==ZYDIS_MNEMONIC_ADD && src.type==ZYDIS_OPERAND_TYPE_IMMEDIATE) {
+                base=reg;
+                offset=static_cast<Word>(src.imm.value.u);
+                continue;
+            }
+        }
+        for (const auto& op:std::span(ins.operands).first(ins.decoded.operand_count)) {
+            if (op.type!=ZYDIS_OPERAND_TYPE_REGISTER || !(op.actions & ZYDIS_OPERAND_ACTION_MASK_WRITE)) continue;
+            const auto changed=ZydisRegisterGetLargestEnclosing(ZYDIS_MACHINE_MODE_LEGACY_32,op.reg.value);
+            if (changed!=ZYDIS_REGISTER_NONE &&
+                (changed==table || (base==ZYDIS_REGISTER_NONE ? changed==receiver : changed==base || changed==index)))
+                return false;
+        }
+    }
+    return false;
 }
 
 Function build_function(Word entry, Unit& unit, const Program& program, const JumpTargets& jumps,
@@ -2372,6 +2580,29 @@ Function build_function(Word entry, Unit& unit, const Program& program, const Ju
                     throw std::runtime_error("Unverified longjmp transfer");
                 instruction.resumes_jump = true;
                 add_binding("longjmp", "Original CRT restores the saved registers and jumps to the saved continuation");
+            } else if (const auto handlers=program.exception_targets.find(address);handlers!=program.exception_targets.end()) {
+                for (const auto target:handlers->second) {
+                    const auto owner=program.callable_owner(target);
+                    if (!owner) throw std::runtime_error("Uncompiled exception handler at "+hex32(target));
+                    reference(target,*owner);
+                }
+                instruction.allowed_targets.assign(handlers->second.begin(),handlers->second.end());
+                add_binding("exception_map",address==0xbf435 ? "Unwind actions in the FuncInfo records passed to 0xBACE6" :
+                            "SEH scope tables passed to 0xBB4B4, selected by filter and handler role",instruction.allowed_targets);
+            } else if (address==logic_enter_call || address==logic_leave_call) {
+                const bool enter=address==logic_enter_call;
+                if (hex_bytes(Bytes(instruction.bytes).first(length))!=(enter ? "FF96B8050000" : "FF96BC050000") ||
+                    hex_bytes(code.read(logic_setter(address),16))!="8B44240450B978D4EE01E891E9FAFFC3" ||
+                    hex_bytes(code.read(enter ? 0x227f0 : 0x22800,10))!=(enter ? "8B4424048981B8050000" : "8B4424048981BC050000"))
+                    throw std::runtime_error("Unverified scene hook installation");
+                add_binding("module_handler","Scene hooks from module-exports.tsv, verified against the installing object's relocated code");
+            } else if (address==logic_message_call) {
+                if (hex_bytes(Bytes(instruction.bytes).first(length))!="FF5624" ||
+                    hex_bytes(code.read(0x48265,10))!="C7052857EF01E0800400" ||
+                    hex_bytes(code.read(0x4811b,5))!="E8F050FFFF" ||
+                    hex_bytes(code.read(0x3d210,7))!="8B442404894124")
+                    throw std::runtime_error("Unverified message handler installation");
+                add_binding("module_handler","Engine +0x10 registrations in module-exports.tsv, checked against the active receiver's owner");
             } else if (logic_export_field(address)) {
                 const auto opcode = address == logic_register_call ? "FF5118" :
                                     address == logic_constructor_call ? "FF15EC55EF01" : "FF15E855EF01";
@@ -2382,6 +2613,8 @@ Function build_function(Word entry, Unit& unit, const Program& program, const Ju
                     throw std::runtime_error("Unverified logic export installation at " + hex32(address));
                 add_binding("module_export","Named COFF export in module-exports.tsv; loaded owner, text, relocations and field checked at dispatch");
             } else if (import) {
+                if (kernel_data_export(import->ordinal))
+                    throw std::runtime_error("Control transfer through Xbox kernel data at " + hex32(address));
                 instruction.kernel_ordinal = import->ordinal;
                 add_binding("kernel_import", std::string(import->name) + " (ordinal " + std::to_string(import->ordinal) + ")");
             } else if (const auto found = jumps.find(address); found != jumps.end()) {
@@ -2506,9 +2739,11 @@ Function build_function(Word entry, Unit& unit, const Program& program, const Ju
             continue;
         }
         std::optional<Word> slot;
-        if (op.type==ZYDIS_OPERAND_TYPE_MEMORY && op.mem.index==ZYDIS_REGISTER_NONE && op.mem.segment==ZYDIS_REGISTER_DS &&
-            register_index(op.mem.base)>=0 && op.mem.disp.value>=0 &&
-            state->second[register_index(op.mem.base)].kind==TableValue::first_word) slot=static_cast<Word>(op.mem.disp.value);
+        if (op.type==ZYDIS_OPERAND_TYPE_MEMORY && op.mem.index==ZYDIS_REGISTER_NONE &&
+            (op.mem.segment==ZYDIS_REGISTER_DS || (op.mem.segment==ZYDIS_REGISTER_SS && op.mem.base==ZYDIS_REGISTER_EBP)) &&
+            register_index(op.mem.base)>=0 && op.mem.disp.value>=0 && op.mem.disp.value<=0x1000 &&
+            (state->second[register_index(op.mem.base)].kind==TableValue::first_word ||
+             secondary_table(function,binding.address,op.mem.base))) slot=static_cast<Word>(op.mem.disp.value);
         else if (op.type==ZYDIS_OPERAND_TYPE_REGISTER && register_index(op.reg.value)>=0 &&
                  state->second[register_index(op.reg.value)].kind==TableValue::slot) slot=state->second[register_index(op.reg.value)].offset;
         if (op.type==ZYDIS_OPERAND_TYPE_REGISTER && register_index(op.reg.value)>=0 &&
@@ -2604,8 +2839,8 @@ XbeFlow xbe_flow(const std::map<Word,Function>& functions, const Program& progra
 }
 
 // Bind indirect transfers that read a location whose every original value is known.
-void bind_flow_sites(std::map<Word,Function>& functions, Units& units, const Program& program, Xbe& image, const XbeFlow& flow,
-                     std::size_t& module_dispatch) {
+void bind_flow_sites(std::map<Word,Function>& functions, Units& units, const Program& program, Xbe& image,
+                     const XbeFlow& flow, CodeCache& code) {
     for (auto& [entry,function]:functions) {
         auto& unit=units.at(entry);
         if (std::ranges::none_of(unit.bindings,[](const Site& s){return s.kind=="runtime_dispatch";})) continue;
@@ -2631,12 +2866,17 @@ void bind_flow_sites(std::map<Word,Function>& functions, Units& units, const Pro
             if (location==flow.locations.end() || location->second.unknown) continue;
             const auto& found=location->second;
             if (found.module_callbacks) {
-                if (!found.routines.empty()) continue;
-                // Modules install their own routines and engine routines read from its tables.
+                if (!found.routines.empty() || (binding.address!=logic_update_call && binding.address!=logic_indexed_call)) continue;
+                const bool update=binding.address==logic_update_call;
+                if (hex_bytes(code.read(0x3aa88,20))!="8B412085C0740F8B5424043B511C77068B0490C2" ||
+                    (update ? hex_bytes(code.read(0x3d56f,19))!="8B56208B4E0C52E805D5FFFF85C0A3E455EF01" :
+                              hex_bytes(code.read(0x3d6ec,14))!="8B4E0C57E88BD3FFFFA3E055EF01"))
+                    throw std::runtime_error("Unverified module callback selection at "+hex32(binding.address));
+                // invoke_native also verifies the exact table entry before dispatch.
                 ins.address_taken_bound=true;
                 binding.kind="module_callback";
-                binding.reason="Entry of the current module record's callback table (0x3AA80), installed through engine +0x00";
-                ++module_dispatch;
+                binding.reason=update ? "0x3AA80 callback table indexed by the active receiver's +0x20 field" :
+                                        "0x3AA80 callback table indexed by the original argument in EDI";
                 continue;
             }
             if (found.routines.empty()) continue;
@@ -2645,6 +2885,129 @@ void bind_flow_sites(std::map<Word,Function>& functions, Units& units, const Pro
             binding.reason=std::format("Every original store to {} {} ({} routines)",
                 key->first==TableValue::global ? "global" : "field", hex32(key->second), found.routines.size());
             binding.targets=ins.allowed_targets;
+        }
+    }
+}
+
+// Producers and consumers can be separated by arbitrary numbers of stores,
+// copies and API calls. Resolve the recovered registration paths against the
+// decoded image. The addresses in the catalog identify sources, never a list
+// of acceptable destinations supplied independently of the executable.
+void bind_callback_sources(std::map<Word,Function>& functions, Program& program, Xbe& image, CodeCache& code,const Decoder& decoder) {
+    std::map<Word,std::pair<Instruction*,Site*>> pending;
+    for (auto& [entry,fn]:functions) {
+        for (auto& site:program.units.at(entry).bindings)
+            if (site.kind=="runtime_dispatch")
+                pending.emplace(site.address,std::pair{&fn.instructions.at(site.address),&site});
+    }
+    for (const auto& rule:xbe_callbacks) {
+        std::set<Word> targets;
+        std::string reason(rule.path);
+        auto add=[&](Word source,Word value) {
+            if (!program.callable_owner(value))
+                throw std::runtime_error("Uncompiled callback from " + hex32(source) + " to " + hex32(value));
+            targets.insert(value);
+        };
+        for (const auto pc:rule.producers) {
+            add(pc,program.callback_operands.at(pc));
+            reason+=" "+hex32(pc);
+        }
+        for (const auto& reg:rule.registrations) {
+            reason+=std::format(" {}[{}]",hex32(reg.routine),reg.argument);
+            for (const auto call:program.callers.at(reg.routine)) {
+                const auto owner=program.map.containing(call)->entry;
+                if (reg.owner && reg.owner!=owner) continue;
+                if (reg.factory_type && program.registration_argument(call,3,code,decoder).second!=reg.factory_type) continue;
+                const auto [pc,value]=program.registration_argument(call,reg.argument,code,decoder);
+                if (value) add(pc,value);
+            }
+        }
+        for (const auto& range:rule.words) {
+            reason+=" "+hex32(range.begin);
+            if (range.end) reason+=".."+hex32(range.end);
+            for (Word cell=range.begin;cell<(range.end ? range.end : range.begin+4);cell+=4) {
+                const auto word=image.initial_word(cell);
+                if (!word) throw std::runtime_error("Missing callback word at " + hex32(cell));
+                if (range.end && (!*word || *word==UINT32_MAX)) continue;
+                add(cell,*word);
+            }
+        }
+        if (targets.empty()) throw std::runtime_error("Empty callback source set for " + reason);
+        for (const auto pc:rule.sites) {
+            const auto it=pending.find(pc);
+            if (it==pending.end()) throw std::runtime_error("Missing or duplicate callback site " + hex32(pc));
+            auto [ins,site]=it->second;
+            ins->allowed_targets.assign(targets.begin(),targets.end());
+            site->targets=ins->allowed_targets;
+            site->kind="callback_source";
+            site->reason=reason;
+            pending.erase(it);
+        }
+    }
+    // Empty callback sets are facts about the supported program, not a
+    // default for unknown data flow. Check every named word and the stores
+    // to the relevant driver fields. A new registration invalidates the
+    // corresponding proof even if the original null initialization remains.
+    std::map<Word,std::set<Word>> writers;
+    for (const auto& rule:uninstalled_callbacks)
+        for (const auto word:rule.zero_words) writers.try_emplace(word);
+    const auto device_field=[](Word pc,Word offset) {
+        return pc>=0x112d80 && pc<0x125e00 &&
+            (offset==0x15dc || offset==0x190 || offset==0x848 || offset==0x18c || offset==0x401a88);
+    };
+    for (const auto& [entry,fn]:functions) for (const auto& [pc,ins]:fn.instructions) {
+        for (const auto& op:std::span(ins.operands).first(ins.decoded.operand_count_visible)) {
+            if (op.type!=ZYDIS_OPERAND_TYPE_MEMORY || !(op.actions & ZYDIS_OPERAND_ACTION_MASK_WRITE)) continue;
+            const auto disp=static_cast<Word>(op.mem.disp.value);
+            if (writers.contains(disp) || disp==0x1f4e87c ||
+                (device_field(pc,disp) && op.mem.base!=ZYDIS_REGISTER_ESP))
+                writers[disp].insert(pc);
+        }
+    }
+    const auto require_writers=[&](Word offset,std::set<Word> expected) {
+        if (writers[offset]!=expected) throw std::runtime_error("Unexpected callback stores at "+hex32(offset));
+    };
+    require_writers(0x1f4d7f8,{0x13175});
+    require_writers(0x1f4a334,{0xc35d5});
+    require_writers(0x1f4e87c,{0xa4a8c,0xa3e63});
+    require_writers(0x848,{0x11f197});
+    for (Word offset:{0x15dc,0x190,0x18c,0x401a88}) require_writers(offset,{});
+    const auto require_callers=[&](Word target,std::set<Word> expected) {
+        if (program.callers.at(target)!=expected)
+            throw std::runtime_error("Unexpected callback setter callers at "+hex32(target));
+    };
+    require_callers(0x1556d,{0x12de2});
+    require_callers(0x1316c,{0xc35d0,0xc35e3});
+    require_callers(0xbc778,{0x3d414,0x3d4d4,0x3d599,0x3d661,0x3d713});
+    require_callers(0xd752e,{0xd68f3,0xd6924});
+    require_callers(0x12fd59,{0xb7852,0xb797e,0xb7cd3});
+    if (program.units.at(0x145370).platform!="InputInitialize")
+        throw std::runtime_error("USB callback analysis requires native input initialization");
+    for (const auto& rule:uninstalled_callbacks) {
+        std::string reason(rule.path);
+        if (!rule.zero_words.size() && !rule.evidence.size()) throw std::runtime_error("Missing callback evidence");
+        for (const auto cell:rule.zero_words) {
+            const auto word=image.initial_word(cell);
+            const bool bss=std::ranges::any_of(image.sections(),[&](const Section& s) {
+                return cell>=s.address+s.raw_size && std::uint64_t(cell)+4<=std::uint64_t(s.address)+s.size;
+            });
+            if (word ? *word!=0 : !bss) throw std::runtime_error("Expected zero callback at "+hex32(cell));
+            if (cell!=0x1f4d7f8 && cell!=0x1f4a334) require_writers(cell,{});
+            reason+=" "+hex32(cell);
+        }
+        for (const auto& [pc,bytes]:rule.evidence) {
+            if (!program.mapped(pc) || hex_bytes(code.read(pc,static_cast<unsigned>(bytes.size()/2)))!=bytes)
+                throw std::runtime_error("Invalid callback evidence at "+hex32(pc));
+            reason+=" "+hex32(pc);
+        }
+        for (const auto pc:rule.sites) {
+            const auto it=pending.find(pc);
+            if (it==pending.end()) throw std::runtime_error("Missing or duplicate callback site "+hex32(pc));
+            auto [ins,site]=it->second;
+            ins->reject_transfer=true;
+            site->kind="uninstalled_callback";
+            site->reason=reason;
+            pending.erase(it);
         }
     }
 }
@@ -2791,7 +3154,7 @@ int recompile_xbe(const Path& input, const Path& maps, const Path& output, bool 
     std::ostringstream header, index, index_declarations;
     std::set<Word> symbols;
 
-    header << banner(image) << "#pragma once\n#include \"xbox/cpu.h\"\n#include <algorithm>\nnamespace xbox_native {\n";
+    header << banner(image) << "#pragma once\n#include \"xbox/compiled_ram.h\"\n#include <algorithm>\nnamespace xbox_native {\n";
     index << "namespace {\n"
           << "const std::array<CompiledFunction," << program.units.size() + program.alternate_owners.size() << "> functions{{\n";
     std::size_t total_source{}, assigned_rows{}, lowered_count{};
@@ -2804,8 +3167,8 @@ int recompile_xbe(const Path& input, const Path& maps, const Path& output, bool 
     std::map<Word, Function> built;
     for (auto& [entry, unit] : program.units)
         built.emplace(entry, build_function(entry, unit, program, jumps, image, code, decoder, tables));
-    std::size_t module_dispatch = 0;
-    bind_flow_sites(built, program.units, program, image, xbe_flow(built, program, image), module_dispatch);
+    bind_flow_sites(built, program.units, program, image, xbe_flow(built, program, image), code);
+    bind_callback_sources(built,program,image,code,decoder);
     // The rest are bounded only by address: an XBE routine whose address appears in
     // the image, a kernel thunk, or an entry of a loaded and verified module.
     for (auto& [entry, unit] : program.units) for (auto& binding : unit.bindings) if (binding.kind == "runtime_dispatch") {

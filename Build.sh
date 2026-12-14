@@ -95,7 +95,7 @@ stamp="$build_directory/generated.stamp"
 if [[ ! -d $generated || ! -f $stamp || $(cat "$stamp") != "$fingerprint" ]]; then
     echo 'Generating native code from the verified executable and disc modules...'
     rm -rf -- "$generated" "$generated.tmp" "$stamp"
-    "$tool" xbe "$xbe" "$maps" "$generated" --allow-partial --disc "$disc" | tee "$logs/generate.log"
+    "$tool" xbe "$xbe" "$maps" "$generated" --disc "$disc" | tee "$logs/generate.log"
     printf '%s\n' "$fingerprint" > "$stamp"
 fi
 

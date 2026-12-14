@@ -67,6 +67,6 @@ struct LoweredFunction {
 };
 
 LoweredFunction lower(const Function& function);
-std::string lower_vertex_loop(const Function&, std::uint32_t header);
+std::string lower_float_block(const Function&, std::uint32_t header, std::uint32_t* fallthrough = nullptr);
 
 } // namespace xbox_native

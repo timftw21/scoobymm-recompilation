@@ -109,11 +109,11 @@ Bytes resource(unsigned id) {
 // only the extracted executable and copied disc image may name data\local.
 std::filesystem::path relative_path(std::string_view value,bool data=false) {
     const auto path=utf8_path(value);
-    if(path.empty() || path.is_absolute() || path.has_root_name() || path.has_root_directory() || value.find_first_of("\r\n\t:")!=std::string_view::npos)
+    if(path.empty() || path.is_absolute() || path.has_root_name() || path.has_root_directory() || value.find_first_of("\r\n\t:\0",0,5)!=std::string_view::npos)
         throw std::runtime_error("Invalid path in installation manifest.");
     for(const auto& part:path) if(part==".." || part==".") throw std::runtime_error("Invalid installation path.");
     const auto first=*path.begin();
-    if(first=="build" || (first=="data" && !(data && (path=="data/local/default.xbe" || path=="data/local/game.iso"))))
+    if(!_wcsicmp(first.c_str(),L"build") || (!_wcsicmp(first.c_str(),L"data") && !(data && (path=="data/local/default.xbe" || path=="data/local/game.iso"))))
         throw std::runtime_error("The installation manifest includes private user data.");
     return path;
 }
@@ -280,10 +280,21 @@ void remove_stale_uninstallers() {
     constexpr std::wstring_view prefix=L"scoobymm-uninstall-",suffix=L".exe";
     std::error_code error;const auto directory=std::filesystem::temp_directory_path(error);if(error) return;
     for(std::filesystem::directory_iterator item(directory,error),end;!error && item!=end;item.increment(error)) {
-        const std::wstring_view name=item->path().filename().native();
+        const auto filename=item->path().filename();
+        const std::wstring_view name=filename.native();
         if(!name.starts_with(prefix) || !name.ends_with(suffix) || name.size()<=prefix.size()+suffix.size()) continue;
         const auto digits=name.substr(prefix.size(),name.size()-prefix.size()-suffix.size());
-        if(std::ranges::all_of(digits,[](wchar_t c) {return c>=L'0' && c<=L'9';})) DeleteFileW(item->path().c_str());
+        if(!std::ranges::all_of(digits,[](wchar_t c) {return c>=L'0' && c<=L'9';}) ||
+           !std::filesystem::is_regular_file(item->symlink_status(error))) continue;
+        // A matching filename alone does not establish ownership in a shared temp folder.
+        const auto module=LoadLibraryExW(item->path().c_str(),nullptr,LOAD_LIBRARY_AS_DATAFILE_EXCLUSIVE|LOAD_LIBRARY_AS_IMAGE_RESOURCE);
+        if(!module) continue;
+        const auto entry=FindResourceW(module,MAKEINTRESOURCEW(3),RT_RCDATA);
+        const auto data=entry?LoadResource(module,entry):nullptr;
+        const auto bytes=data?static_cast<const char*>(LockResource(data)):nullptr;
+        const bool ours=bytes && std::string_view(bytes,SizeofResource(module,entry)).starts_with(payload_marker);
+        FreeLibrary(module);
+        if(ours) DeleteFileW(item->path().c_str());
     }
 }
 // Windows paths may differ only in letter case, as typed or as stored on disk.
@@ -326,13 +337,20 @@ void write_manifest(const std::filesystem::path& path,const std::set<std::filesy
     std::string text(marker);text+='\n';for(const auto& file:files) text+=text_of(file)+'\n';
     xbox_native::write_text(path,text);
 }
-std::set<std::filesystem::path> installed_files(const std::filesystem::path& root) {
+std::set<std::filesystem::path> installed_files(const std::filesystem::path& root,const std::vector<Entry>& entries) {
     const auto path=root/"install-manifest.txt";
-    if(std::filesystem::file_size(path)>256*1024) throw std::runtime_error("Invalid installation manifest.");
+    if(linked(path) || std::filesystem::file_size(path)>256*1024) throw std::runtime_error("Invalid installation manifest.");
     std::ifstream input(path);std::string line;std::getline(input,line);
     if(line!=marker) throw std::runtime_error("This folder belongs to another program. Choose an empty installation folder.");
     std::set<std::filesystem::path> files;
-    while(std::getline(input,line)) files.insert(relative_path(line,true));
+    while(std::getline(input,line)) {
+        const auto file=relative_path(line,true);
+        if(std::ranges::find(entries,file,&Entry::path)==entries.end() && file!="Uninstall.exe" && file!="data/local/default.xbe" && file!="data/local/game.iso")
+            throw std::runtime_error("Installation manifest contains an unknown file. No files were removed.");
+        if(linked(root/file)) throw std::runtime_error("An application path crosses a link or junction.");
+        files.insert(file);
+    }
+    if(input.bad() || !input.eof()) throw std::runtime_error("Cannot read the installation manifest.");
     return files;
 }
 // desktop: create or remove the desktop shortcut; empty keeps the current choice.
@@ -346,16 +364,20 @@ void install(const std::filesystem::path& iso,const std::filesystem::path& chose
     SetupLock lock(root);
     if(!std::filesystem::exists(root/"install-manifest.txt") && !available_destination(root))
         throw std::runtime_error("Choose an empty folder, or the folder containing an existing installation.");
-    const auto previous_files=std::filesystem::exists(root/"install-manifest.txt")?installed_files(root):std::set<std::filesystem::path>{};
     const auto entries=payload();
+    const auto previous_files=std::filesystem::exists(root/"install-manifest.txt")?installed_files(root,entries):std::set<std::filesystem::path>{};
+    std::set<std::filesystem::path> recorded{"Uninstall.exe","data/local/default.xbe"};
+    if(copy_disc || previous_files.contains("data/local/game.iso")) recorded.insert("data/local/game.iso");
     std::uint64_t payload_bytes=0;
     for(const auto& entry:entries) {
         payload_bytes+=entry.size;
-        if(linked((root/entry.path).parent_path())) throw std::runtime_error("An application folder crosses a link or junction.");
-        if(std::filesystem::exists(root/entry.path) && !previous_files.contains(entry.path))
+        recorded.insert(entry.path);
+    }
+    for(const auto& file:recorded) {
+        if(linked(root/file)) throw std::runtime_error("An application path crosses a link or junction.");
+        if(std::filesystem::exists(root/file) && !previous_files.contains(file))
             throw std::runtime_error("The destination contains an unrelated application file. Choose an empty folder.");
     }
-    for(const auto& file:previous_files) if(linked((root/file).parent_path())) throw std::runtime_error("An application folder crosses a link or junction.");
     for(const auto folder:{"data/local","data/user"}) if(linked(root/folder)) throw std::runtime_error("The game-data folder crosses a link or junction.");
     report(1,0,"Checking your game image");
     {auto disc=open_disc(iso);verified_executable(*disc);}
@@ -386,18 +408,12 @@ void install(const std::filesystem::path& iso,const std::filesystem::path& chose
     }
     install_game_files(iso,staging,root,copy_disc);
     checked(CopyFileW(module_path().c_str(),(staging/"Uninstall.exe").c_str(),TRUE)!=FALSE,"Cannot prepare the uninstaller");
-    std::set<std::filesystem::path> recorded;for(const auto& entry:entries) recorded.insert(entry.path);
-    recorded.insert("Uninstall.exe");recorded.insert("data/local/default.xbe");
-    if(copy_disc || previous_files.contains("data/local/game.iso")) recorded.insert("data/local/game.iso");
+    // Publish ownership first so a subsequent run can repair an interrupted update.
     write_manifest(staging/"install-manifest.txt",recorded);
-    // Until every file is in place the folder's manifest also lists the previous
-    // files, so an interrupted update is repaired by running Setup again.
-    auto pending=recorded;pending.insert(previous_files.begin(),previous_files.end());
-    write_manifest(staging/"install-manifest.pending",pending);
     std::vector<std::filesystem::path> files(recorded.begin(),recorded.end());
-    files.push_back("data/user/settings.cfg");files.push_back("install-manifest.txt");cancellation();
+    files.push_back("data/user/settings.cfg");cancellation();
     // Detect a running game before replacing or removing any of its application files.
-    for(const auto& file:pending) if(file!="data/local/game.iso" && std::filesystem::exists(root/file)) {
+    for(const auto& file:recorded) if(file!="data/local/game.iso" && std::filesystem::exists(root/file)) {
         const auto handle=CreateFileW((root/file).c_str(),GENERIC_WRITE|DELETE,FILE_SHARE_READ,nullptr,OPEN_EXISTING,FILE_ATTRIBUTE_NORMAL,nullptr);
         if(handle==INVALID_HANDLE_VALUE) throw std::runtime_error("Close the game and its diagnostics, then try installing again.");
         CloseHandle(handle);
@@ -406,19 +422,13 @@ void install(const std::filesystem::path& iso,const std::filesystem::path& chose
     const auto move=[&](const std::filesystem::path& from,const std::filesystem::path& to) {
         checked(MoveFileExW(from.c_str(),to.c_str(),MOVEFILE_REPLACE_EXISTING|MOVEFILE_WRITE_THROUGH)!=FALSE,"Cannot finish installing application files");
     };
-    move(staging/"install-manifest.pending",root/"install-manifest.txt");
+    move(staging/"install-manifest.txt",root/"install-manifest.txt");
     unsigned committed=0;
     for(const auto& file:files) {
-        if(reuse_disc && file=="data/local/game.iso") continue;
-        if(!std::filesystem::exists(staging/file)) continue;
+        if((reuse_disc || !copy_disc) && file=="data/local/game.iso") continue;
         std::filesystem::create_directories((root/file).parent_path());
         move(staging/file,root/file);
         report(4,unsigned(++committed*100/files.size()),"Finishing installation");
-    }
-    // Remove application files that this version no longer ships.
-    for(const auto& file:previous_files) if(!recorded.contains(file)) {
-        std::error_code error;std::filesystem::remove(root/file,error);
-        for(auto parent=file.parent_path();!parent.empty();parent=parent.parent_path()) RemoveDirectoryW((root/parent).c_str());
     }
     if(registration) register_install(root,desktop,payload_bytes+uninstaller_bytes+xbox_native::target::file_size);
     report(4,100,"Ready to play. Your installation is complete.");
@@ -430,14 +440,7 @@ void uninstall(const std::filesystem::path& chosen) {
     const auto path=root/"install-manifest.txt";
     if(!std::filesystem::exists(path)) throw std::runtime_error("This folder is not an installed copy of the game.");
     SetupLock lock(root);
-    const auto recorded=installed_files(root);
-    const auto entries=payload();std::vector<std::filesystem::path> files;
-    for(const auto& file:recorded) {
-        if(std::ranges::find(entries,file,&Entry::path)==entries.end() && file!="Uninstall.exe" && file!="data/local/default.xbe" && file!="data/local/game.iso")
-            throw std::runtime_error("Uninstall manifest contains an unknown file. No files were removed.");
-        if(linked((root/file).parent_path())) throw std::runtime_error("An uninstall path crosses a link or junction.");
-        files.push_back(file);
-    }
+    const auto files=installed_files(root,payload());
     for(const auto& file:files) if(std::filesystem::exists(root/file)) {
         const auto handle=CreateFileW((root/file).c_str(),GENERIC_WRITE|DELETE,FILE_SHARE_READ,nullptr,OPEN_EXISTING,FILE_ATTRIBUTE_NORMAL,nullptr);
         if(handle==INVALID_HANDLE_VALUE) throw std::runtime_error("Close the game and its diagnostics before uninstalling. No files were removed.");
@@ -466,8 +469,7 @@ void uninstall(const std::filesystem::path& chosen) {
     if(const auto cache=root/"data/user/hud-cache";std::filesystem::is_directory(cache) && !linked(cache)) {
         std::error_code error;
         for(const auto& item:std::filesystem::directory_iterator(cache,error)) {
-            const auto extension=item.path().extension();
-            if(item.is_regular_file(error) && (extension==".hud" || extension==".tmp")) std::filesystem::remove(item.path(),error);
+            if(item.is_regular_file(error) && xbox_native::hud_cache_file(item.path())) std::filesystem::remove(item.path(),error);
         }
         RemoveDirectoryW(cache.c_str());
     }
@@ -819,7 +821,7 @@ int wmain(int argc,wchar_t** argv) {
                 // Windows cannot delete a running program: a temporary copy removes this one.
                 // A silent request therefore returns once that copy has started.
                 const auto temporary=std::filesystem::temp_directory_path()/std::format("scoobymm-uninstall-{}.exe",GetCurrentProcessId());
-                checked(CopyFileW(self.c_str(),temporary.c_str(),FALSE)!=FALSE,"Cannot start the uninstaller");
+                checked(CopyFileW(self.c_str(),temporary.c_str(),TRUE)!=FALSE,"Cannot start the uninstaller");
                 auto parameters=L"--uninstall \""+uninstall_root.native()+L"\" --wait "+std::to_wstring(GetCurrentProcessId());
                 if(silent) parameters+=L" --silent";
                 checked(reinterpret_cast<INT_PTR>(ShellExecuteW(nullptr,L"open",temporary.c_str(),parameters.c_str(),nullptr,silent?SW_HIDE:SW_SHOWNORMAL))>32,"Cannot start the uninstaller");

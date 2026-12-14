@@ -146,7 +146,7 @@ public:
     void enhance(const RenderEnhancements&);
     RenderEnhancements enhancements() const;
     int max_samples() const;
-    std::string enhancement_error() const;
+    std::string take_enhancement_error();
     void present(bool vsync);
     ID3D11Device* native_device() const;
     ID3D11DeviceContext* native_context() const;

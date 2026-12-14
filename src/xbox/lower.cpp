@@ -35,7 +35,8 @@ std::string label(std::uint32_t address) { return std::format("i_{:08X}", addres
 // Reject a destination outside an evidence-bound set at the originating instruction.
 std::string allowed_check(const Instruction& instruction, std::string_view at) {
     if (instruction.reject_transfer)
-        return std::format("    throw xbox_native::NativeBoundary({}, \"indirect transfer has no original destination\");\n", at);
+        return std::format("    throw xbox_native::NativeBoundary({}, "
+                           "std::format(\"no callback registered for transfer to 0x{{:08X}}\", target));\n", at);
     if (instruction.address_taken_bound)
         return std::format("    if (!xbox_native::address_taken_target(target)) throw xbox_native::NativeBoundary({}, "
                            "std::format(\"indirect transfer to 0x{{:08X}}, which the image never names\", target));\n", at);
@@ -61,6 +62,7 @@ public:
     bool returns = false;
     bool floating = false;
     bool divide_faults = false;
+    std::uint32_t float_block_end = 0;
     std::set<std::uint32_t> loop_headers;
     const Function* function = nullptr;
     std::set<std::uint32_t> jump_continuations;
@@ -69,6 +71,7 @@ public:
     std::ostringstream body;
     bool relocatable = false;
     const Instruction* active = nullptr;
+    const char* ram() const { return relocatable ? "memory" : "ram"; }
 
     bool billboard_batch() const {
         return !relocatable && (function->entry == 0x2C500 || function->entry == 0x37F40);
@@ -115,13 +118,13 @@ public:
             if (active->relocated_immediate) return relocated_word(active->decoded.raw.imm[0].offset);
             return constant(operand.imm.is_signed ? static_cast<std::uint32_t>(operand.imm.value.s)
                                                   : static_cast<std::uint32_t>(operand.imm.value.u));
-        case ZYDIS_OPERAND_TYPE_MEMORY: return "memory.load<" + type(operand.size) + ">(" + address(operand) + ')';
+        case ZYDIS_OPERAND_TYPE_MEMORY: return std::string(ram()) + ".load<" + type(operand.size) + ">(" + address(operand) + ')';
         default: throw std::runtime_error("Unsupported operand type");
         }
     }
     void write(const ZydisDecodedOperand& operand, const std::string& value) {
         if (operand.type == ZYDIS_OPERAND_TYPE_MEMORY) {
-            body << "    memory.store<" << type(operand.size) << ">(" << address(operand)
+            body << "    " << ram() << ".store<" << type(operand.size) << ">(" << address(operand)
                  << ", static_cast<" << type(operand.size) << ">(" << value << "));\n";
         } else if (operand.type == ZYDIS_OPERAND_TYPE_REGISTER) {
             const auto part = reg(operand.reg.value);
@@ -305,7 +308,7 @@ public:
                 body << "    auto step=memory.load<std::uint32_t>(fp_address);\n"
                      << "    if (cpu.clock && cpu.clock->frame_step) step=cpu.clock->frame_step(cpu.clock->context,step);\n"
                      << "    auto* fp_memory=&step;\n";
-            } else body << "    auto* fp_memory=memory." << (memory->actions & ZYDIS_OPERAND_ACTION_MASK_WRITE ? "access" : "read_access") << "(fp_address," << memory->size/8 << ");\n";
+            } else body << "    auto* fp_memory=" << ram() << "." << (memory->actions & ZYDIS_OPERAND_ACTION_MASK_WRITE ? "access" : "read_access") << "(fp_address," << memory->size/8 << ");\n";
         }
         if (!control) {
             body << "    cpu.floating.instruction=" << pc(instruction.address) << ";\n"
@@ -318,9 +321,28 @@ public:
                 body << "    cpu.floating.opcode=" << (((ins.opcode&7U)<<8)|((ins.raw.modrm.mod<<6)|(ins.raw.modrm.reg<<3)|ins.raw.modrm.rm)) << "U;\n";
             }
         }
+        // Keep the guest x87 stack resident. For arithmetic on the fixed
+        // executable, let the compiler address the already checked operand
+        // directly instead of making an external call per instruction.
+        const bool inline_fp = !relocatable && !compare_flags && (!control || status) &&
+            (!memory || ((memory->size==32 || memory->size==64) && !mnemonic.starts_with("fi")));
+        if (inline_fp) {
+            body << "#if defined(__clang__) && defined(__x86_64__)\n";
+            if (memory) {
+                const bool write = memory->actions & ZYDIS_OPERAND_ACTION_MASK_WRITE;
+                body << std::format("    asm volatile(\"{}{} %0\" : {}(*reinterpret_cast<{}std::byte(*)[{}]>(fp_memory)));\n",
+                    mnemonic, memory->size==32 ? 's' : 'l', write ? "\"+m\"" : ": \"m\"", write ? "" : "const ", memory->size/8);
+            } else if (status) {
+                body << "    std::uint16_t fp_value; asm volatile(\"fnstsw %0\" : \"=a\"(fp_value));\n";
+            } else {
+                body << std::format("    asm volatile(\".byte 0x{:02X},0x{:02X}\" : : );\n",ins.opcode,modrm);
+            }
+            body << "#else\n";
+        }
         if (status || compare_flags) body << "    const auto fp_value=";
         else body << "    ";
         body << helper << '(' << (memory?"fp_memory":"") << ");\n";
+        if (inline_fp) body << "#endif\n";
         if (status) write(instruction.operands[0],"fp_value");
         if (compare_flags) {
             uses_flags=writes_flags=true;
@@ -418,8 +440,11 @@ public:
         }
         if(loop_headers.contains(instruction.address)) {
             body << "    if(xbox_native::checkpoint_due(cpu)) { commit(); xbox_native::checkpoint(cpu," << pc(instruction.address) << "); }\n";
-            body << lower_vertex_loop(*function,instruction.address);
+            if (!billboard_batch()) body << lower_float_block(*function,instruction.address);
         }
+        if (!relocatable && !billboard_batch() && instruction.address >= float_block_end &&
+            ins.opcode_map==ZYDIS_OPCODE_MAP_DEFAULT && ins.opcode>=0xD8 && ins.opcode<=0xDF)
+            body << lower_float_block(*function,instruction.address,&float_block_end);
         bool terminator = false;
         const bool packed = std::ranges::any_of(visible, [](const auto& operand) {
             return operand.type == ZYDIS_OPERAND_TYPE_REGISTER && operand.reg.value >= ZYDIS_REGISTER_MM0 &&
@@ -483,6 +508,8 @@ public:
             body << "    flags=xbox_native::sub_flags<" << bits << ">(flags,expected,prior);\n    if(expected==prior) {\n";
             if(!locked) write(operands[0],"desired");
             body << "    } else {\n";
+            // Even a failed CMPXCHG issues a write to a memory destination.
+            if(!locked && operands[0].type==ZYDIS_OPERAND_TYPE_MEMORY) write(operands[0],"prior");
             write(register_operand(accumulator),"prior");
             body << "    }\n";
             break;
@@ -712,7 +739,7 @@ public:
                 value = "(cpu.clock && cpu.clock->frame_step ? cpu.clock->frame_step(cpu.clock->context, " + value + ") : " + value + ")";
             }
             body << "    const auto value = " << value << ";\n    esp -= " << width / 8
-                 << "U;\n    memory.store<" << type(width) << ">(esp, static_cast<" << type(width) << ">(value));\n";
+                 << "U;\n    " << ram() << ".store<" << type(width) << ">(esp, static_cast<" << type(width) << ">(value));\n";
             break;
         }
         case ZYDIS_MNEMONIC_PUSHF: case ZYDIS_MNEMONIC_PUSHFD: {
@@ -735,7 +762,7 @@ public:
             const auto width = ins.operand_width;
             if (width != 16 && width != 32) throw std::runtime_error("Unsupported pop width");
             used.insert(4); dirty.insert(4);
-            body << "    const auto value = memory.load<" << type(width) << ">(esp);\n    esp += " << width / 8 << "U;\n";
+            body << "    const auto value = " << ram() << ".load<" << type(width) << ">(esp);\n    esp += " << width / 8 << "U;\n";
             write(operands[0], "value"); break;
         }
         case ZYDIS_MNEMONIC_CALL: {
@@ -760,7 +787,7 @@ public:
                 body << "    if (target != " << pc(*instruction.checked_target) << ") throw xbox_native::NativeBoundary("
                      << pc(instruction.address) << ", \"indirect call differs from its verified target\");\n";
             used.insert(4); dirty.insert(4);
-            body << "    esp -= 4U;\n    memory.store<std::uint32_t>(esp, " << pc(next)
+            body << "    esp -= 4U;\n    " << ram() << ".store<std::uint32_t>(esp, " << pc(next)
                  << ");\n    commit();\n    cpu.eip = " << pc(instruction.target().value_or(instruction.address)) << ";\n    ";
             if (instruction.kernel_ordinal) body << "xbox_native::call_kernel<" << *instruction.kernel_ordinal << ">(cpu,memory);\n";
             else if (instruction.missing_target)
@@ -963,7 +990,7 @@ public:
             returns=true;
             if (ins.operand_width != 32) throw std::runtime_error("Unsupported return width");
             used.insert(4); dirty.insert(4);
-            body << "    const auto return_address = memory.load<std::uint32_t>(esp);\n"
+            body << "    const auto return_address = " << ram() << ".load<std::uint32_t>(esp);\n"
                  << "    esp += " << (4U + (ins.operand_count_visible ? static_cast<unsigned>(operands[0].imm.value.u) : 0U))
                  << "U;\n    cpu.eip = return_address;\n    goto done;\n";
             terminator = true; break;
@@ -1023,6 +1050,7 @@ LoweredFunction lower(const Function& function) {
     } else {
         out << "void " << symbol << "(Cpu& cpu, [[maybe_unused]] Memory& memory) {\n";
     }
+    if (!function.relocatable) out << "    [[maybe_unused]] CompiledRam::Access ram(memory);\n";
     if (function.relocatable) {
         out << "    const auto code_base = cpu.eip - " << (multiple_entries ? "entry" : constant(function.entry)) << ";\n";
     }
@@ -1047,12 +1075,15 @@ LoweredFunction lower(const Function& function) {
         out << "    auto " << registers[index] << " = cpu.registers[" << index << "];\n";
     if (emitter.uses_flags) out << "    auto flags = cpu.flags;\n";
     if (emitter.calls) {
-        out << "    const auto commit = [&] {\n";
+        // An out-of-line closure makes every captured guest register escape
+        // to the host stack, even on paths without a call or preemption.
+        const auto inline_hint = function.relocatable ? "" : "[[gnu::always_inline]] ";
+        out << "    const auto commit = [&] " << inline_hint << "{\n";
         for (const auto index : emitter.dirty) out << "        cpu.registers[" << index << "] = " << registers[index] << ";\n";
         if (emitter.writes_flags) out << "        cpu.flags = flags;\n";
         out << "    };\n";
         if (emitter.restores) {
-            out << "    const auto restore = [&] {\n";
+            out << "    const auto restore = [&] " << inline_hint << "{\n";
             for (const auto index : emitter.used) out << "        " << registers[index] << " = cpu.registers[" << index << "];\n";
             if (emitter.uses_flags) out << "        flags = cpu.flags;\n";
             out << "    };\n";

@@ -7,6 +7,12 @@
 #include <vector>
 
 namespace xbox_native {
+bool hud_cache_file(const std::filesystem::path& path) {
+    const auto name = path_text(path.filename());
+    return name.size() == 25 && name.find_first_not_of("0123456789ABCDEF") == 16 &&
+           name[16] == '-' && name[17] >= '2' && name[17] <= '4' && name.ends_with("-v2.hud");
+}
+
 std::unique_ptr<Disc> open_disc(const std::filesystem::path& path) {
     if (!std::filesystem::is_regular_file(path)) throw std::runtime_error("Choose your Scooby-Doo! Mystery Mayhem disc image file.");
     try { return std::make_unique<Disc>(path); }
@@ -26,13 +32,29 @@ DiscEntry verified_executable(Disc& disc) {
 namespace {
 // Files appear under their final names only once complete, so an interrupted
 // import never leaves half of one behind.
-void publish(const std::filesystem::path& finished, const std::filesystem::path& name) {
-    std::filesystem::rename(finished, name);
-}
 struct Partial {
     std::filesystem::path path;
+    std::ofstream output;
     bool done = false;
-    ~Partial() { if (!done) { std::error_code ignored; std::filesystem::remove(path, ignored); } }
+    Partial(const std::filesystem::path& destination, const char* suffix) : path(destination) {
+        path += suffix;
+        output.open(path, std::ios::binary | std::ios::noreplace);
+        // Only a successful exclusive open gives us a file to clean up.
+        if (!output) throw std::runtime_error("Cannot create " + path_text(path));
+        output.exceptions(std::ios::failbit | std::ios::badbit);
+    }
+    void publish(const std::filesystem::path& destination) {
+        if (output.is_open()) output.close();
+        std::filesystem::rename(path, destination);
+        done = true;
+    }
+    ~Partial() {
+        if (done) return;
+        output.exceptions(std::ios::goodbit);
+        if (output.is_open()) output.close();
+        std::error_code ignored;
+        std::filesystem::remove(path, ignored);
+    }
 };
 }
 
@@ -42,6 +64,11 @@ void install_game_files(const GameFilesRequest& request, const InstallProgress& 
     const auto check = [&] { if (cancellation) cancellation(); };
     auto disc = open_disc(request.iso);
     const auto entry = verified_executable(*disc);
+    const auto executable = request.local / "default.xbe";
+    for (const auto& output : {executable, request.settings}) {
+        if (std::filesystem::exists(output) && std::filesystem::equivalent(request.iso, output))
+            throw std::runtime_error("The disc image is in the path needed for " + path_text(output.filename()));
+    }
     std::filesystem::create_directories(request.local);
     std::filesystem::create_directories(request.settings.parent_path());
     const auto image = request.local / "game.iso";
@@ -50,12 +77,10 @@ void install_game_files(const GameFilesRequest& request, const InstallProgress& 
     if (request.copy_disc && !same_image) {
         if (std::filesystem::space(request.local).available < disc->size() + entry.size + 16 * 1024 * 1024)
             throw std::runtime_error("There is not enough free space to copy the game image. Choose another folder or keep the image in its current location.");
-        Partial copy{image.string() + ".copying"};
+        Partial copy{image, ".copying"};
         {
             File source(request.iso);
-            std::ofstream output(copy.path, std::ios::binary | std::ios::noreplace);
-            if (!output) throw std::runtime_error("Cannot create the copied game image.");
-            output.exceptions(std::ios::failbit | std::ios::badbit);
+            auto& output = copy.output;
             std::vector<std::byte> buffer(4 * 1024 * 1024);
             unsigned previous = 101;
             for (std::uint64_t offset = 0; offset < source.size();) {
@@ -74,18 +99,14 @@ void install_game_files(const GameFilesRequest& request, const InstallProgress& 
             auto copied = open_disc(copy.path);
             verified_executable(*copied);
         }
-        publish(copy.path, image);
-        copy.done = true;
+        copy.publish(image);
     }
     check();
     report(100, "Extracting the game executable");
-    const auto executable = request.local / "default.xbe";
     {
-        Partial extracted{executable.string() + ".extracting"};
+        Partial extracted{executable, ".extracting"};
         {
-            std::ofstream output(extracted.path, std::ios::binary | std::ios::noreplace);
-            if (!output) throw std::runtime_error("Cannot create the game executable.");
-            output.exceptions(std::ios::failbit | std::ios::badbit);
+            auto& output = extracted.output;
             std::vector<std::byte> buffer(1024 * 1024);
             for (std::uint64_t offset = 0; offset < entry.size;) {
                 const auto count = static_cast<std::size_t>(std::min<std::uint64_t>(buffer.size(), entry.size - offset));
@@ -101,8 +122,7 @@ void install_game_files(const GameFilesRequest& request, const InstallProgress& 
             if (!same_digest(sha256(check_file, 0, check_file.size()), target::sha256))
                 throw std::runtime_error("Extracted game executable failed verification.");
         }
-        publish(extracted.path, executable);
-        extracted.done = true;
+        extracted.publish(executable);
     }
     std::string preferences;
     if (std::filesystem::exists(request.previous_settings)) {
@@ -122,10 +142,11 @@ void install_game_files(const GameFilesRequest& request, const InstallProgress& 
     const auto xbe = path_text(request.xbe_setting), image_path = path_text(disc_path);
     if ((xbe + image_path).find_first_of("\r\n") != std::string::npos)
         throw std::runtime_error("The game-image path contains a line break.");
-    Partial settings{request.settings.string() + ".writing"};
-    write_text(settings.path, "xbe=" + xbe + "\ndisc=" + image_path + '\n' + preferences);
-    publish(settings.path, request.settings);
-    settings.done = true;
+    const auto text = "xbe=" + xbe + "\ndisc=" + image_path + '\n' + preferences;
+    if (text.size() > 256 * 1024) throw std::runtime_error("The updated settings.cfg exceeds 256 KiB.");
+    Partial settings{request.settings, ".writing"};
+    settings.output << text;
+    settings.publish(request.settings);
     report(100, "Game files ready");
 }
 }

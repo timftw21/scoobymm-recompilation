@@ -54,7 +54,7 @@ private:
     SDL_Window* window_{};
     SDL_Gamepad* gamepad_{};
     PlayOptions& options_;
-    RenderEnhancements enhanced_;
+    bool back_down_{}, start_down_{};
     bool hidden_, playing_{}, focused_{}, cursor_hidden_{};
     int pacing_rate_ = -1;
     std::uint64_t deadline_{};

@@ -134,6 +134,8 @@ public:
         if(overlaps(base_,bytes_.size())) throw std::runtime_error("Guest mappings overlap");
         for(unsigned i=0;i<region_count_;++i) if(overlaps(regions_[i].base,regions_[i].bytes.size()))
             throw std::runtime_error("Guest mappings overlap");
+        for(unsigned i=0;i<io_count_;++i) if(overlaps(io_[i].base,io_[i].size))
+            throw std::runtime_error("Native IO overlaps mapped storage");
         if (primary_offset != UINT32_MAX && (primary_offset > bytes_.size() || bytes.size() > bytes_.size() - primary_offset))
             throw std::runtime_error("Guest alias exceeds primary RAM");
         regions_[region_count_++]={base,bytes,primary_offset};
@@ -149,7 +151,7 @@ public:
     static constexpr std::uint8_t inaccessible = 1, read_only = 2;
     void prefetch(std::uint32_t address) const {
         if(address>=base_ && static_cast<std::uint64_t>(address)-base_<bytes_.size())
-            _mm_prefetch(reinterpret_cast<const char*>(bytes_.data()+address-base_),_MM_HINT_NTA);
+            _mm_prefetch(reinterpret_cast<const char*>(bytes_.data()+(address-base_)),_MM_HINT_NTA);
     }
     template<class T> T exchange(std::uint32_t address,T value) {
         auto* target=pointer(address,sizeof(T),true);

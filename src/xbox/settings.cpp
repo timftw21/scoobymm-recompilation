@@ -89,6 +89,7 @@ void PlayerSettings::load(const std::filesystem::path& file) {
             return found == control_names.end() ? -1 : found - control_names.begin();
         };
         if (key == "xbe" || key == "disc") {
+            if (value.find_first_of("\r\0", 0, 2) != value.npos) throw invalid();
             auto path = std::filesystem::path(std::u8string(value.begin(), value.end()));
             (key == "xbe" ? next.xbe : next.disc) = std::move(path);
         } else if (key == "refresh_rate") next.refresh_rate = number(0, 1000);
@@ -125,13 +126,17 @@ void PlayerSettings::load(const std::filesystem::path& file) {
 }
 
 void PlayerSettings::save(const std::filesystem::path& file) const {
+    const auto executable = path_text(xbe), image = path_text(disc);
+    if ((executable + image).find_first_of("\r\n\0", 0, 3) != std::string::npos)
+        throw std::runtime_error("Invalid media path in settings.cfg");
     std::filesystem::create_directories(file.parent_path());
     auto pending = file;
     pending += std::format(".{}.tmp", host::process_id());
+    std::ofstream out(pending, std::ios::binary | std::ios::noreplace);
+    if (!out) throw std::runtime_error("Cannot create " + path_text(pending));
     try {
-        std::ofstream out(pending, std::ios::binary);
         out.exceptions(std::ios::badbit | std::ios::failbit);
-        out << "xbe=" << path_text(xbe) << "\ndisc=" << path_text(disc)
+        out << "xbe=" << executable << "\ndisc=" << image
             << "\nrefresh_rate=" << refresh_rate << "\nvolume=" << volume
             << "\nshow_fps=" << show_fps << "\nmuted=" << muted << "\nmute_unfocused=" << mute_unfocused
             << "\naspect_ratio=" << aspect_shape(aspect).name << "\nfullscreen=" << fullscreen << "\nvsync=" << vsync
@@ -146,6 +151,8 @@ void PlayerSettings::save(const std::filesystem::path& file) const {
         try { host::replace_file(pending, file); }
         catch (const std::system_error& error) { throw std::system_error(error.code(), "Saving settings.cfg"); }
     } catch (...) {
+        out.exceptions(std::ios::goodbit);
+        if (out.is_open()) out.close();
         std::error_code ignored;
         std::filesystem::remove(pending, ignored);
         throw;

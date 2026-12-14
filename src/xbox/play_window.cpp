@@ -32,7 +32,7 @@ int pad_value(SDL_Gamepad* pad, PadInput input) {
 }
 }
 
-PlayWindow::PlayWindow(PlayOptions& options) : options_(options), enhanced_(options.enhancements), hidden_(options.hidden) {
+PlayWindow::PlayWindow(PlayOptions& options) : options_(options), hidden_(options.hidden) {
     SDL_SetHint(SDL_HINT_WINDOWS_INTRESOURCE_ICON, "1");
     SDL_SetHint(SDL_HINT_WINDOWS_INTRESOURCE_ICON_SMALL, "1");
     if (!SDL_InitSubSystem(subsystems)) throw std::runtime_error(SDL_GetError());
@@ -173,10 +173,6 @@ DiagnosticKeys PlayWindow::take_diagnostic_keys() { return std::exchange(diagnos
 
 void PlayWindow::settings_changed() {
     renderer_->enhance(options_.enhancements);
-    if (options_.enhancements != enhanced_) {
-        enhanced_ = options_.enhancements;
-        if (const auto error = renderer_->enhancement_error(); !error.empty()) notify(Notice::error, "Enhancements", error);
-    }
     const bool fullscreen = (SDL_GetWindowFlags(window_) & SDL_WINDOW_FULLSCREEN) != 0;
     if (!hidden_ && fullscreen != options_.fullscreen && !SDL_SetWindowFullscreen(window_, options_.fullscreen))
         options_.fullscreen = fullscreen;
@@ -193,6 +189,7 @@ void PlayWindow::refresh_gamepad() {
     if (gamepad_ && !SDL_GamepadConnected(gamepad_)) {
         SDL_CloseGamepad(gamepad_);
         gamepad_ = nullptr;
+        back_down_ = start_down_ = false;
         next_rumble_ = 0;
     }
     if (gamepad_) return;
@@ -223,6 +220,16 @@ bool PlayWindow::poll() {
     }
     SDL_Event event;
     while (SDL_PollEvent(&event)) {
+        // Polling live state here can see both presses for each queued event.
+        // Track the transition in event order, including releases during remapping.
+        bool chord = false;
+        if ((event.type == SDL_EVENT_GAMEPAD_BUTTON_DOWN || event.type == SDL_EVENT_GAMEPAD_BUTTON_UP) &&
+            gamepad_ && event.gbutton.which == SDL_GetGamepadID(gamepad_)) {
+            const bool held = back_down_ && start_down_;
+            if (event.gbutton.button == SDL_GAMEPAD_BUTTON_BACK) back_down_ = event.gbutton.down;
+            if (event.gbutton.button == SDL_GAMEPAD_BUTTON_START) start_down_ = event.gbutton.down;
+            chord = !held && back_down_ && start_down_;
+        }
         // A binding waiting for input takes the next key or controller input.
         if (menu_->visible && menu_->capture(event)) continue;
         if (menu_->visible || options_.show_fps) menu_->event(event);
@@ -235,12 +242,6 @@ bool PlayWindow::poll() {
         // Esc leaves the launcher; during play, Exit game in settings closes the game.
         const bool escape = event.type == SDL_EVENT_KEY_DOWN && !event.key.repeat && event.key.scancode == SDL_SCANCODE_ESCAPE;
         const bool guide = event.type == SDL_EVENT_GAMEPAD_BUTTON_DOWN && event.gbutton.button == SDL_GAMEPAD_BUTTON_GUIDE;
-        const bool chord = [&] {
-            if (event.type != SDL_EVENT_GAMEPAD_BUTTON_DOWN || !gamepad_ || event.gbutton.which != SDL_GetGamepadID(gamepad_)) return false;
-            if (event.gbutton.button == SDL_GAMEPAD_BUTTON_BACK) return SDL_GetGamepadButton(gamepad_, SDL_GAMEPAD_BUTTON_START);
-            if (event.gbutton.button == SDL_GAMEPAD_BUTTON_START) return SDL_GetGamepadButton(gamepad_, SDL_GAMEPAD_BUTTON_BACK);
-            return false;
-        }();
         if (playing_ && (escape || guide || chord)) menu_->visible = !menu_->visible;
         else if (escape) return false;
         if (event.type == SDL_EVENT_QUIT || event.type == SDL_EVENT_WINDOW_CLOSE_REQUESTED) return false;

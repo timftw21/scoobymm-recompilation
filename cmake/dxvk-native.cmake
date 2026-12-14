@@ -1,13 +1,10 @@
-# DXVK Native 3.2 (D3D11 and DXGI over Vulkan), built from its release source
-# with muon so that no Python or Meson is needed. The release already contains
-# the swapchain-resize fix (doitsujin/dxvk 3dbf33cb2205dd0d573cbc7a65e3855d97a4800b).
-# Its submodules are pinned to the commits DXVK 3.2 records. libdisplay-info's
-# name table generator is Python upstream; a Perl port replaces it.
-set(SCOOBYMM_DXVK_VERSION 3.2)
-set(SCOOBYMM_DXVK_SO_VERSION 0.30200)
+# Build DXVK Native with Muon and the submodule revisions from the release.
+# DXVK appends the major version and two digits each for minor and patch to ABI 0.
+set(SCOOBYMM_DXVK_VERSION 3.2.1)
+set(SCOOBYMM_DXVK_SO_VERSION 0.30201)
 FetchContent_Declare(scoobymm_dxvk_source
     URL https://codeload.github.com/doitsujin/dxvk/tar.gz/refs/tags/v${SCOOBYMM_DXVK_VERSION}
-    URL_HASH SHA256=01015A228EC73EC4F27CDC614A840656AA2D09E59FCEC1CDB2B624BCE9E41565
+    URL_HASH SHA256=232E5F2F31528C0426A95664F29E5525B61B102F5FFD2AB02CB77B6BFD3DBCE7
     SOURCE_DIR "${CMAKE_BINARY_DIR}/_deps/dxvk-${SCOOBYMM_DXVK_VERSION}-src"
     SOURCE_SUBDIR scoobymm-no-cmake DOWNLOAD_EXTRACT_TIMESTAMP FALSE)
 FetchContent_Declare(scoobymm_muon
@@ -29,7 +26,7 @@ scoobymm_dxvk_submodule(scoobymm_dxvk_vulkan include/vulkan KhronosGroup/Vulkan-
 scoobymm_dxvk_submodule(scoobymm_dxvk_spirv include/spirv KhronosGroup/SPIRV-Headers
     04f10f650d514df88b76d25e83db360142c7b174 1B220E3EEC1714F0451B0E3652979BD280EDF10893F617837B88E6359A804DED)
 scoobymm_dxvk_submodule(scoobymm_dxvk_spv subprojects/dxbc-spirv doitsujin/dxbc-spirv
-    43d274a81abd3196725b2e6f9d0e9145f7e6d4d3 DEFF47AB3CD504D41B4833B55C6882B8714F5DC9AECA93EE0CFCDCE4CCEE74BE)
+    2ecf5bc90a18faf8ed54d2e54f5bb973fdfc445f DD9A0F1500139ACEDA7FA2703A95BAACF5923860CAD843EFB6B7A3A9B7008E43)
 scoobymm_dxvk_submodule(scoobymm_dxvk_spv_headers subprojects/dxbc-spirv/submodules/spirv_headers KhronosGroup/SPIRV-Headers
     c8ad050fcb29e42a2f57d9f59e97488f465c436d 5B6F38B430F1C68C7395C570053403DA14EB4CECC7FCB4040E7A5248C2F63874)
 scoobymm_dxvk_submodule(scoobymm_dxvk_directx include/native/directx Joshua-Ashton/mingw-directx-headers
@@ -42,9 +39,7 @@ find_program(scoobymm_dxvk_glslang NAMES glslang glslangValidator REQUIRED)
 find_program(scoobymm_dxvk_perl perl REQUIRED)
 # The swapchain resize fix (3dbf33cb) makes ChangeProperties resize the surface to
 # the new description, not the old one; without it a window presents at its
-# previous dimensions after a Wayland resize. DXVK 3.2 contains it
-# (src/d3d11/d3d11_swapchain.cpp, setSurfaceExtent in ChangeProperties); stop if a
-# different release is pinned that does not.
+# previous dimensions after a Wayland resize. Check each release for this fix.
 file(READ "${scoobymm_dxvk_source_SOURCE_DIR}/src/d3d11/d3d11_swapchain.cpp" scoobymm_dxvk_swapchain)
 string(FIND "${scoobymm_dxvk_swapchain}" "setSurfaceExtent({ pDesc->Width, pDesc->Height })" scoobymm_dxvk_fixed)
 if(scoobymm_dxvk_fixed EQUAL -1)

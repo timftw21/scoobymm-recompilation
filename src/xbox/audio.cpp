@@ -169,6 +169,8 @@ void Audio::select_packet(Voice& value) {
     value.source_address = value.playing ? value.packets->front().source_address : 0;
     value.byte_count = static_cast<std::uint32_t>(value.source.size());
     value.play_frames = frames(value.format, value.byte_count);
+    value.play_start = value.loop_start = value.loop_frames = 0;
+    value.loop = false;
     value.cached_block = UINT32_MAX;
     if (!value.playing) value.cursor = 0;
 }
@@ -181,9 +183,12 @@ void Audio::advance_packets(Voice& value) {
     }
 }
 void Audio::queue_packet(std::uint32_t id, std::span<const std::byte> bytes,std::uint32_t source_address) {
+    if (bytes.size() > UINT32_MAX) throw std::runtime_error("Audio stream packet exceeds the guest address space");
     Voice::Packet packet{std::vector(bytes.begin(), bytes.end()),source_address};
     StreamLock lock(stream_);
     auto& value = voice(id);
+    if (value.bus != AudioBus::none || (!value.packets && value.byte_count))
+        throw std::runtime_error("Cannot queue stream packets on a buffer or mix bus");
     if (!frames(value.format, static_cast<std::uint32_t>(bytes.size()))) throw std::runtime_error("Empty audio stream packet");
     if (!value.packets) value.packets = std::make_unique<std::deque<Voice::Packet>>();
     const auto start = value.packets->empty();
@@ -255,11 +260,13 @@ void Audio::synchronize_playback() {
     }
 }
 void Audio::data(std::uint32_t id,std::span<const std::byte> bytes,std::uint32_t source_address) {
+    if(bytes.size()>UINT32_MAX) throw std::runtime_error("Audio buffer exceeds the guest address space");
     AudioFormat format;{StreamLock lock(stream_);const auto& value=voice(id);format=value.format;
         if(value.bus!=AudioBus::none && !bytes.empty()) throw std::runtime_error("Mix buses cannot carry encoded sample data");}
     frames(format,static_cast<std::uint32_t>(bytes.size()));
     std::vector<std::byte> encoded(bytes.begin(),bytes.end());
     StreamLock lock(stream_);auto& value=voice(id);
+    if(value.packets) throw std::runtime_error("Cannot replace stream packets with buffer data");
     value.encoded.swap(encoded);value.source=value.encoded;value.cached_block=UINT32_MAX;value.source_address=source_address;
     value.byte_count=static_cast<std::uint32_t>(bytes.size());
     value.cursor=0;value.play_start=0;value.play_frames=frames(value.format,value.byte_count);
@@ -267,9 +274,11 @@ void Audio::data(std::uint32_t id,std::span<const std::byte> bytes,std::uint32_t
     value.loop_start=0;value.loop_frames=value.play_frames;value.playing=false;
 }
 void Audio::bind(std::uint32_t id,std::span<const std::byte> bytes,std::uint32_t source_address) {
+    if(bytes.size()>UINT32_MAX) throw std::runtime_error("Audio buffer exceeds the guest address space");
     std::vector<std::byte> retired;
     StreamLock lock(stream_);auto& value=voice(id);
     if(value.bus!=AudioBus::none && !bytes.empty()) throw std::runtime_error("Mix buses cannot bind encoded sample data");
+    if(value.packets) throw std::runtime_error("Cannot replace stream packets with buffer data");
     value.encoded.swap(retired);value.source=bytes;value.cached_block=UINT32_MAX;value.source_address=source_address;
     value.byte_count=static_cast<std::uint32_t>(bytes.size());value.cursor=0;value.play_start=0;
     value.environment_history={};
@@ -279,6 +288,7 @@ void Audio::bind(std::uint32_t id,std::span<const std::byte> bytes,std::uint32_t
 void Audio::format(std::uint32_t id,AudioFormat format) {
     StreamLock lock(stream_);auto& value=voice(id);validate(format,value.bus!=AudioBus::none);
     if(value.format==format) {value.step=format.rate/48000.0;return;}
+    if(value.packets && !value.packets->empty()) throw std::runtime_error("Flush audio packets before changing format");
     const auto bytes=[&](std::uint32_t count){return count/(value.format.tag==0x69?64:1)*value.format.block_align;};
     // The bound size is memory capacity; only complete codec blocks are playable.
     // Default regions can include allocation padding after the last block.
@@ -287,6 +297,7 @@ void Audio::format(std::uint32_t id,AudioFormat format) {
     const auto play_frames=count(bytes(value.play_start+value.play_frames))-play_start;
     const auto loop_start=frames(format,bytes(value.loop_start));
     const auto loop_frames=count(bytes(value.loop_start+value.loop_frames))-loop_start;
+    if(value.loop_frames && !loop_frames) throw std::runtime_error("Audio loop contains no complete blocks in the new format");
     const auto cursor_bytes=bytes(static_cast<std::uint32_t>(value.cursor));
     const auto cursor=cursor_bytes/format.block_align*(format.tag==0x69?64:1);
     value.format=format;value.step=format.rate/48000.0;value.cached_block=UINT32_MAX;
@@ -327,6 +338,7 @@ std::array<float,2> Audio::sample(Voice& value,std::uint32_t frame) {
 void Audio::play(std::uint32_t id, bool loop, bool restart, bool synchronized) {
     StreamLock lock(stream_);auto& value=voice(id);
     if(value.bus==AudioBus::none && !value.play_frames) throw std::runtime_error("Cannot play an empty audio buffer");
+    if(value.bus==AudioBus::none && loop && !value.loop_frames) throw std::runtime_error("Cannot play an empty audio loop");
     if(restart || value.cursor>=value.play_frames) value.cursor=0;
     if (restart || !value.playing) value.envelope_frame = 0;
     value.release_remaining = 0;
@@ -365,8 +377,8 @@ AudioPosition Audio::positions(std::uint32_t id) {
     const auto ahead=std::max(bytes(32),std::uint32_t(value.format.block_align));
     const auto loop_start=bytes(value.loop_start),loop_size=bytes(value.loop_frames);
     const auto write=value.loop && loop_size && play>=loop_start && play-loop_start<loop_size
-        ?loop_start+(play+ahead)%loop_size:(play+ahead)%value.byte_count;
-    return {play,write};
+        ?loop_start+(std::uint64_t(play-loop_start)+ahead)%loop_size:(std::uint64_t(play)+ahead)%value.byte_count;
+    return {play,static_cast<std::uint32_t>(write)};
 }
 std::uint32_t Audio::position(std::uint32_t id) {return positions(id).play;}
 void Audio::position(std::uint32_t id,std::uint32_t bytes) {
@@ -378,9 +390,11 @@ void Audio::position(std::uint32_t id,std::uint32_t bytes) {
 }
 void Audio::region(std::uint32_t id,bool loop,std::uint32_t start,std::uint32_t bytes) {
     StreamLock lock(stream_);auto& value=voice(id);
+    if(value.packets) throw std::runtime_error("Cannot set a buffer region on an audio stream");
     const auto first=frames(value.format,start),count=frames(value.format,bytes);
     const auto total=loop?value.play_frames:value.byte_count/value.format.block_align*(value.format.tag==0x69?64:1);
     if(first>total || count>total-first) throw std::runtime_error("Audio region exceeds its buffer");
+    if(loop && first==total) throw std::runtime_error("Audio loop is empty");
     if(loop){value.loop_start=first;value.loop_frames=count?count:total-first;}
     else {value.play_start=first;value.play_frames=count?count:total-first;value.cursor=0;value.loop_start=0;value.loop_frames=value.play_frames;}
 }
@@ -476,24 +490,23 @@ void Audio::mix_bins(std::span<float> output,unsigned frame_count) {
     for(auto& value:voices_) {
         if(!value.used || !value.playing || value.pause_mode || value.bus!=AudioBus::none) continue;
         const auto channels=value.format.channels;
+        const auto wrap_loop=[&] {
+            if(value.loop && value.loop_frames && value.cursor>=value.loop_start+value.loop_frames) {
+                value.cursor=value.loop_start+std::fmod(value.cursor-value.loop_start,static_cast<double>(value.loop_frames));
+                value.cached_block=UINT32_MAX;
+            }
+        };
+        wrap_loop();
         std::array<std::array<float,2>,32> samples;unsigned count=0;
         for(;count<frame_count;++count) {
             if(value.packets) {
                 advance_packets(value);
                 if(!value.playing) break;
             }
-            if(value.cursor>=value.play_frames) {
-                if(!value.loop || !value.loop_frames){value.playing=false;break;}
-                value.cursor=value.loop_start+std::fmod(value.cursor-value.loop_start,static_cast<double>(value.loop_frames));
-                value.cached_block=UINT32_MAX;
-            }
-            if(value.loop && value.cursor>=value.loop_start+value.loop_frames) {
-                value.cursor=value.loop_start+std::fmod(value.cursor-value.loop_start,static_cast<double>(value.loop_frames));
-                value.cached_block=UINT32_MAX;
-            }
+            if(value.cursor>=value.play_frames) {value.playing=false;break;}
             const auto first=static_cast<std::uint32_t>(value.cursor);
             auto second=first+1;
-            if(value.loop && second>=value.loop_start+value.loop_frames) second=value.loop_start;
+            if(value.loop && value.loop_frames && second>=value.loop_start+value.loop_frames) second=value.loop_start;
             else second=std::min(second,value.play_frames-1);
             const auto blend=static_cast<float>(value.cursor-first);
             const auto a=sample(value,value.play_start+first);
@@ -507,6 +520,7 @@ void Audio::mix_bins(std::span<float> output,unsigned frame_count) {
             const auto level = value.release_remaining ? value.release_gain : envelope_gain(value);
             for(unsigned channel=0;channel<channels;++channel) samples[count][channel]=(a[channel]+(b[channel]-a[channel])*blend)*level;
             value.cursor+=value.step*value.spatial_pitch;
+            wrap_loop();
             if(value.level_frames || value.level!=1) {
                 for(unsigned channel=0;channel<channels;++channel) samples[count][channel]*=value.level;
                 if(value.level_frames && !--value.level_frames) value.level=value.level_target;

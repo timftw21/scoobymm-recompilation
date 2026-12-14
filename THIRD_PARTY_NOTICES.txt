@@ -205,7 +205,7 @@ SOFTWARE.
 Zycore, Zydis submodule: https://github.com/zyantific/zycore-c
 Copyright (c) 2018-2024 Florian Bernd and Joel Höner, under the same MIT License.
 
-DXVK Native 3.2 (zlib/libpng license): https://github.com/doitsujin/dxvk
+DXVK Native 3.2.1 (zlib/libpng license): https://github.com/doitsujin/dxvk
 Direct3D 11 on Vulkan for the Linux build, shipped as lib/libdxvk_d3d11.so.0 and
 lib/libdxvk_dxgi.so.0. The release already contains the swapchain resize fix
 3dbf33cb2205dd0d573cbc7a65e3855d97a4800b. It is built from its release source
@@ -236,7 +236,7 @@ freely, subject to the following restrictions:
 
 Compiled into the DXVK libraries (the license texts also ship in the AppImage's licenses/ folder):
 
-dxbc-spirv (MIT): https://github.com/doitsujin/dxbc-spirv
+dxbc-spirv (MIT): https://github.com/doitsujin/dxbc-spirv/tree/2ecf5bc90a18faf8ed54d2e54f5bb973fdfc445f
 Copyright (c) 2025 Philip Rebohle
 
 libdisplay-info (MIT), DXVK's pinned fork: https://github.com/doitsujin/libdisplay-info

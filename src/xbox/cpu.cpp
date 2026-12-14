@@ -26,8 +26,17 @@ std::uint64_t Memory::load_mapped(std::uint32_t address,unsigned width) const {
         if (width <= 4) return low;
         return low | (std::uint64_t(io->read(io->context, offset + 4, 4)) << 32);
     }
+    const auto* source=mapped_pointer(address,width,false);
     std::uint64_t value{};
-    std::memcpy(&value,mapped_pointer(address,width,false),width);
+    // A mapped access is always a scalar. Constant-size copies also work
+    // for unaligned addresses in the write-combined and physical aliases.
+    switch (width) {
+    case 1: std::memcpy(&value,source,1); break;
+    case 2: std::memcpy(&value,source,2); break;
+    case 4: std::memcpy(&value,source,4); break;
+    case 8: std::memcpy(&value,source,8); break;
+    default: throw std::runtime_error("Invalid scalar read width");
+    }
     if constexpr (std::endian::native==std::endian::big) value=std::byteswap(value);
     return value;
 }
@@ -39,14 +48,23 @@ void Memory::store_mapped(std::uint32_t address,unsigned width,std::uint64_t val
         return;
     }
     if constexpr (std::endian::native==std::endian::big) value=std::byteswap(value);
-    std::memcpy(mapped_pointer(address,width,true),&value,width);
+    auto* target=mapped_pointer(address,width,true);
+    switch (width) {
+    case 1: std::memcpy(target,&value,1); break;
+    case 2: std::memcpy(target,&value,2); break;
+    case 4: std::memcpy(target,&value,4); break;
+    case 8: std::memcpy(target,&value,8); break;
+    default: throw std::runtime_error("Invalid scalar write width");
+    }
 }
 std::byte* Memory::mapped_pointer(std::uint32_t address, std::size_t size, bool write) const {
     const auto primary = [&](std::uint32_t offset) {
         if (!blocked_pages_.empty() && size) {
             const auto first = offset >> 12, last = static_cast<std::uint32_t>((offset + size - 1) >> 12);
-            if (std::ranges::any_of(blocked_pages_.subspan(first, last - first + 1), [write](auto flags) { return flags & (write ? inaccessible | read_only : inaccessible); }))
-                throw std::runtime_error(std::format("Guest memory access at 0x{:08X} violates page protection", address));
+            const auto mask = write ? inaccessible | read_only : inaccessible;
+            for (auto page=first; page<=last; ++page)
+                if (blocked_pages_[page] & mask)
+                    throw std::runtime_error(std::format("Guest memory access at 0x{:08X} violates page protection", address));
         }
         return bytes_.data() + offset;
     };
@@ -87,6 +105,17 @@ void write_port(Cpu& cpu,std::uint16_t port,unsigned width,std::uint32_t value) 
 }
 void invoke_native(Cpu& cpu, Memory& memory, std::uint32_t address) {
     const auto caller = cpu.eip;
+    if (caller == logic_update_call || caller == logic_indexed_call) {
+        // 0x3AA80 selects a registered module or engine function. Its result
+        // passes through a global across setjmp. Recheck the original slot.
+        const auto receiver = cpu.registers[esi];
+        const auto owner = memory.load<std::uint32_t>(receiver + 0x0C);
+        const auto index = caller == logic_update_call ? memory.load<std::uint32_t>(receiver + 0x20) : cpu.registers[edi];
+        const auto table = memory.load<std::uint32_t>(owner + 0x20);
+        if (!address || !table || index > memory.load<std::uint32_t>(owner + 0x1C) ||
+            memory.load<std::uint32_t>(table + 4 * index) != address)
+            throw NativeBoundary(caller, "Callback differs from the active logic object's table entry");
+    }
     cpu.eip = address;
     // Loaded logic objects own per-call ABI bindings. Check the caller before
     // selecting any guest, cached XBE, or kernel destination.
@@ -96,7 +125,7 @@ void invoke_native(Cpu& cpu, Memory& memory, std::uint32_t address) {
             return;
         }
     }
-    if (logic_export_field(caller))
+    if (logic_export_field(caller) || logic_setter(caller))
         throw NativeBoundary(address,std::format("No matching disc module export for call at 0x{:08X}",caller));
     if(address>0xFFF00000U && address<0xFFF02000U && !(address&15U)) {
         const auto ordinal=(address-0xFFF00000U)/16;

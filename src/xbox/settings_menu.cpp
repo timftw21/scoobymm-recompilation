@@ -435,6 +435,9 @@ bool SettingsMenu::draw(bool playing, DiagnosticKeys& keys, bool measuring) {
         try { s.save(file_); }
         catch (const std::exception& error) { message = error.what(); }
     }
+    // The renderer applies queued changes in display(), just before this draw.
+    if (auto error = renderer_.take_enhancement_error(); !error.empty())
+        notify(Notice::error, "Enhancements", std::move(error));
     const bool noticing = !notice_.empty() && SDL_GetTicksNS() < notice_until_;
     if (!visible && !s.show_fps && !noticing) return false;
     // The game hides an idle pointer while settings are closed.

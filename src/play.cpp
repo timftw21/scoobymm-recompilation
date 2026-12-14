@@ -45,10 +45,11 @@ bool attach_console(bool arguments) {
         const auto handle = GetStdHandle(id);
         return handle && handle != INVALID_HANDLE_VALUE && GetFileType(handle) != FILE_TYPE_UNKNOWN;
     };
-    bool output = usable(STD_OUTPUT_HANDLE), errors = usable(STD_ERROR_HANDLE);
+    const bool output = usable(STD_OUTPUT_HANDLE);
+    bool errors = usable(STD_ERROR_HANDLE);
     if ((!output || !errors) && arguments && AttachConsole(ATTACH_PARENT_PROCESS)) {
         FILE* stream{};
-        if (!output) output = !freopen_s(&stream, "CONOUT$", "w", stdout);
+        if (!output) freopen_s(&stream, "CONOUT$", "w", stdout);
         if (!errors) errors = !freopen_s(&stream, "CONOUT$", "w", stderr);
     }
     return errors;
@@ -114,7 +115,7 @@ bool discover_media(xbox_native::PlayOptions& options, const Media& media) {
     if (std::filesystem::is_directory(media.local, error)) {
         std::vector<std::filesystem::path> found;
         for (const auto& entry : std::filesystem::directory_iterator(media.local, error)) {
-            auto extension = entry.path().extension().string();
+            auto extension = xbox_native::path_text(entry.path().extension());
             std::ranges::transform(extension, extension.begin(), [](unsigned char c) { return char(std::tolower(c)); });
             if (entry.is_regular_file(error) && (extension == ".iso" || extension == ".xiso")) found.push_back(entry.path());
         }
@@ -127,7 +128,7 @@ bool discover_media(xbox_native::PlayOptions& options, const Media& media) {
         xbox_native::GameFilesRequest request;
         request.iso = candidate;
         request.local = media.local;
-        request.settings = request.previous_settings = media.storage / "settings.cfg";
+        request.settings = request.previous_settings = options.storage / "settings.cfg";
         request.xbe_setting = media.local / "default.xbe";
         try { xbox_native::install_game_files(request); }
         catch (const std::exception&) { continue; }
@@ -181,8 +182,8 @@ void restart(const std::vector<std::string>& args) {
         kept.push_back(args[2]);
         i = 3;
     }
-    constexpr std::array<std::string_view, 4> switches{"--fullscreen", "--mute", "--no-vsync", "--widescreen"};
-    constexpr std::array<std::string_view, 5> valued{"--refresh-rate", "--storage", "--language", "--shader-cache", "--aspect"};
+    constexpr std::array<std::string_view, 5> switches{"--fullscreen", "--mute", "--no-vsync", "--widescreen", "--hidden"};
+    constexpr std::array<std::string_view, 5> valued{"--refresh-rate", "--storage", "--language", "--frames", "--aspect"};
     for (; i < count; ++i) {
         const std::string_view option = args[i];
         if (std::ranges::find(switches, option) != switches.end()) kept.push_back(args[i]);
@@ -396,6 +397,10 @@ int run(const std::vector<std::string>& args) {
         if (capture_at && options.diagnostics.frame.empty()) throw std::runtime_error("--capture-at requires --capture-frame");
         if ((performance_at || options.diagnostics.performance_frames) && options.diagnostics.performance.empty())
             throw std::runtime_error("Performance timing options require --performance");
+        if (!options.diagnostics.frame.empty() && !options.diagnostics.performance.empty() &&
+            std::filesystem::weakly_canonical(std::filesystem::absolute(options.diagnostics.frame)) ==
+            std::filesystem::weakly_canonical(std::filesystem::absolute(options.diagnostics.performance)))
+            throw std::runtime_error("Frame and performance captures require separate directories");
         for (const auto& directory : {options.diagnostics.frame, options.diagnostics.performance}) {
             if (!directory.empty() && std::filesystem::exists(directory))
                 throw std::runtime_error("Diagnostic output must be a new directory");

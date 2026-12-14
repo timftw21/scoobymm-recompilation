@@ -106,14 +106,15 @@ bool LockFile::open(const std::filesystem::path& path) {
     // file meanwhile would lock a deleted inode, so lock again unless the name
     // still refers to the file this descriptor holds.
     for (int attempt = 0; attempt < 16; ++attempt) {
-        const auto descriptor = ::open(path.c_str(), O_RDWR | O_CREAT | O_CLOEXEC, 0600);
+        const auto descriptor = ::open(path.c_str(), O_RDWR | O_CREAT | O_CLOEXEC | O_NOFOLLOW, 0600);
         if (descriptor < 0) return false;
         if (flock(descriptor, LOCK_EX | LOCK_NB)) {
             ::close(descriptor);
             return false;
         }
         struct stat held{}, named{};
-        if (!fstat(descriptor, &held) && !stat(path.c_str(), &named) && held.st_dev == named.st_dev && held.st_ino == named.st_ino) {
+        if (!fstat(descriptor, &held) && S_ISREG(held.st_mode) && !held.st_size &&
+            !lstat(path.c_str(), &named) && held.st_dev == named.st_dev && held.st_ino == named.st_ino) {
             handle_ = descriptor;
             path_ = path;
             return true;
@@ -124,8 +125,10 @@ bool LockFile::open(const std::filesystem::path& path) {
 }
 void LockFile::close() {
     if (handle_ < 0) return;
-    // The lock is still held here, so no other copy can have reopened the name.
-    unlink(path_.c_str());
+    // A pathname may be replaced while we hold the original inode.
+    struct stat held{}, named{};
+    if (!fstat(static_cast<int>(handle_), &held) && !held.st_size && !lstat(path_.c_str(), &named) &&
+        held.st_dev == named.st_dev && held.st_ino == named.st_ino) unlink(path_.c_str());
     ::close(static_cast<int>(handle_));
     handle_ = -1;
     path_.clear();
@@ -150,14 +153,15 @@ void spawn(const std::filesystem::path& program, std::span<const std::string> ar
     envp.push_back(nullptr);
     pid_t child{};
     posix_spawn_file_actions_t actions;
-    posix_spawn_file_actions_init(&actions);
+    auto error = posix_spawn_file_actions_init(&actions);
+    if (error) throw std::system_error(error, std::generic_category(), "Preparing to restart the game");
 #ifdef __linux__
     // The new copy keeps only the standard streams. An AppImage's runtime leaves a
     // descriptor on its mount point open, and a copy that inherited it would keep that
     // mount busy for as long as the new copy runs.
-    posix_spawn_file_actions_addclosefrom_np(&actions, 3);
+    error = posix_spawn_file_actions_addclosefrom_np(&actions, 3);
 #endif
-    const auto error = posix_spawn(&child, program.c_str(), &actions, nullptr, argv.data(), envp.data());
+    if (!error) error = posix_spawn(&child, program.c_str(), &actions, nullptr, argv.data(), envp.data());
     posix_spawn_file_actions_destroy(&actions);
     if (error) throw std::system_error(error, std::generic_category(), "Restarting the game");
 }

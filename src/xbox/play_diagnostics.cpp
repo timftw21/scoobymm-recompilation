@@ -570,7 +570,9 @@ void PlayDiagnostics::stop_performance(std::string_view reason) {
             if (!performance_completed_) performance_result_.error = "Recording stopped before the requested scanout count";
         }
         std::cout << "Performance capture " << path_text(performance_result_.directory) << '\n';
-        window_.notify(Notice::success, "Performance recorded", path_text(performance_result_.directory.filename()));
+        if (performance_result_.error.empty())
+            window_.notify(Notice::success, "Performance recorded", path_text(performance_result_.directory.filename()));
+        else window_.notify(Notice::error, "Performance recording incomplete", performance_result_.error);
     } catch (const std::exception& error) {
         performance_result_.error = error.what();
         std::cerr << "Performance capture failed: " << error.what() << '\n';
