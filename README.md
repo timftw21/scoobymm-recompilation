@@ -20,11 +20,11 @@ AI coding assistants, including Anthropic Claude, have assisted with development
 
 ## Screenshots
 
-| Title Screen | Main Menu |
+| Main Menu | Library Exploration |
 | :---: | :---: |
-| [<img src="resources/screenshots/title-screen.jpg" alt="Title screen with Please Press Start to Begin" width="400">](resources/screenshots/title-screen.jpg) | [<img src="resources/screenshots/main-menu.jpg" alt="Main menu with Recomp Options between Load a Game and Options" width="400">](resources/screenshots/main-menu.jpg) |
-| **Exploration** | **Ghost Encounter** |
-| [<img src="resources/screenshots/library.jpg" alt="Shaggy and Scooby in the library" width="400">](resources/screenshots/library.jpg) | [<img src="resources/screenshots/ghost.jpg" alt="Shaggy and Scooby approaching a blue ghost in the library hall" width="400">](resources/screenshots/ghost.jpg) |
+| [<img src="resources/screenshots/main-menu.jpg" alt="Main menu with Start a New Game selected beside a glowing green ghost" width="400">](resources/screenshots/main-menu.jpg) | [<img src="resources/screenshots/library.jpg" alt="Shaggy facing a blue ghost in the library entrance hall" width="400">](resources/screenshots/library.jpg) |
+| **Ghost Capture** | **Riverside Encounter** |
+| [<img src="resources/screenshots/ghost.jpg" alt="Shaggy and Scooby using the Tome of Doom to catch a blue ghost" width="400">](resources/screenshots/ghost.jpg) | [<img src="resources/screenshots/riverside.jpg" alt="Shaggy and Scooby on a riverside path with glowing skulls behind them" width="400">](resources/screenshots/riverside.jpg) |
 
 ## Current status
 
