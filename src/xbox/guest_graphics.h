@@ -68,6 +68,7 @@ private:
     std::uint32_t initialize(Cpu& cpu, std::uint32_t parameters);
     std::uint32_t sdk_call(Cpu& cpu, std::uint32_t address, std::span<const std::uint32_t> args = {},
                            std::uint32_t device_offset = 0);
+    void limit_screen_copy();
     void submit();
     std::uint32_t read_register(std::uint32_t offset, unsigned width) const;
     void write_register(std::uint32_t offset, unsigned width, std::uint32_t value);

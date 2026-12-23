@@ -34,7 +34,7 @@ float4 nv_log(float x) {
  return float4(exponent,value/exp2(exponent),log2(value),1);
 }
 float4 nv_lit(float4 x) {
- return float4(1,max(x.x,0),x.x>0 && x.y>0 ? pow(x.y,clamp(x.w,-127.99609375,127.99609375)) : 0,1);
+ return float4(1,max(x.x,0),x.x>0 ? x.y>0 ? pow(x.y,clamp(x.w,-127.99609375,127.99609375)) : x.w<0 ? asfloat(0x7F800000) : x.w==0 ? 1 : 0 : 0,1);
 }
 )";
 std::string mac_operation(unsigned opcode) {

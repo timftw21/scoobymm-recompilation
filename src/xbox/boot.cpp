@@ -20,6 +20,7 @@
 #include "../analysis_map.h"
 
 #include <algorithm>
+#include <cmath>
 #include <deque>
 #include <exception>
 #include <functional>
@@ -210,14 +211,16 @@ public:
             services_.draw_widget = [](void* context, Word widget) {
                 static_cast<OfflineBoot*>(context)->graphics_.draw_widget(widget);
             };
+            // Authored timer, rotation and hover increments, and smoothing factors.
             clock_.frame_step = [](void* context, Word authored) {
-                const auto& boot = *static_cast<OfflineBoot*>(context);
-                const auto engine = boot.memory_.load<Word>(0x01EED350);
-                if (!engine || boot.window_->settings().refresh_rate == 30) return authored;
-                // 0x1855F stores elapsed seconds per update. Express it in original
-                // 30 Hz frames for authored timer, rotation and hover increments.
-                const auto dt = std::bit_cast<float>(boot.memory_.load<Word>(engine + 0x290));
-                return std::bit_cast<Word>(std::bit_cast<float>(authored) * (30.f * dt));
+                return std::bit_cast<Word>(std::bit_cast<float>(authored) * static_cast<OfflineBoot*>(context)->original_frames());
+            };
+            clock_.frame_decay = [](void* context, Word authored) {
+                return std::bit_cast<Word>(std::pow(std::bit_cast<float>(authored), static_cast<OfflineBoot*>(context)->original_frames()));
+            };
+            clock_.frame_due = [](void* context) {
+                auto& boot = *static_cast<OfflineBoot*>(context);
+                return boot.frame_cadence_.due(boot.memory_, boot.window_->settings().refresh_rate == 30);
             };
             audio_.output_gain(window->gain());
             recomp_options_ = std::make_unique<RecompOptions>(RecompOptions::Host{window->edit_settings(),
@@ -328,11 +331,13 @@ public:
             status = "guest_error";
         }
         try {
-            if (reason.empty() && !storage_writes_open()) flush_storage();
+            // Saves that an earlier commit could not write are still due after a stop.
+            if ((reason.empty() || !storage_error_.empty()) && !storage_writes_open()) commit_storage();
+            if (!storage_error_.empty()) throw std::runtime_error(storage_error_);
         } catch (const std::exception& stop) {
+            if (reason.empty() || status == "breakpoint") status = "guest_error";
             if (!reason.empty()) reason += ". ";
             reason += stop.what();
-            status = "guest_error";
         }
         const bool unfinished = diagnostics_ && !diagnostics_->finish();
         if (unfinished) {
@@ -440,6 +445,7 @@ private:
     std::vector<Word> shutdown_registrations_;
     KernelServices services_;
     CandleTiming candle_timing_;
+    FrameCadence frame_cadence_;
     GuestClock clock_{this, [](void* context) -> std::uint64_t {
         auto& boot = *static_cast<OfflineBoot*>(context);
         const auto now = boot.interrupt_time();
@@ -483,7 +489,16 @@ private:
     std::array<std::byte,16> storage_key_{};
     Word storage_volume_serial_{};
     bool storage_dirty_{};
+    std::string storage_error_; // Set while saves in memory still wait for a commit.
+    std::uint64_t storage_retry_{}, storage_notice_{};
+    Word storage_failures_{};
 
+    // The original 30 Hz frames in one engine update. 0x1855F stores its elapsed seconds.
+    float original_frames() const {
+        const auto engine = memory_.load<Word>(0x01EED350);
+        if (!engine || window_->settings().refresh_rate == 30) return 1;
+        return 30.f * std::bit_cast<float>(memory_.load<Word>(engine + 0x290));
+    }
     GuestAllocator platform_allocator() {
         return {this, [](void* context, Word size) {
             auto& boot = *static_cast<OfflineBoot*>(context);
@@ -834,6 +849,7 @@ private:
     void report(std::ostream&, std::string_view status, std::string_view reason, const Thread& boot_thread) const;
     void open_storage();
     void flush_storage();
+    bool commit_storage();
     bool storage_writes_open() const {
         return std::ranges::any_of(files_, [](const auto& entry) {
             return entry.second.modified && persistent_path(entry.second.path);
@@ -897,7 +913,14 @@ void OfflineBoot::open_storage() {
         if (std::filesystem::exists(path)) throw std::runtime_error("The playtest save archive requires its original storage.key");
         try { host::random_bytes(storage_key_.data(), storage_key_.size()); }
         catch (const std::exception&) { throw std::runtime_error("Cannot create the playtest save identity"); }
-        write_text(key,{reinterpret_cast<const char*>(storage_key_.data()),storage_key_.size()});
+        const auto pending = storage_ / std::format("storage-{}.tmp", host::process_id());
+        write_text(pending,{reinterpret_cast<const char*>(storage_key_.data()),storage_key_.size()});
+        try { host::replace_file(pending, key); }
+        catch (const std::system_error&) {
+            std::error_code error;
+            std::filesystem::remove(pending,error);
+            throw std::runtime_error("Cannot create the playtest save identity");
+        }
     } else {
         File identity(key);
         if (identity.size() != storage_key_.size()) throw std::runtime_error("Invalid storage.key in the playtest directory");
@@ -961,7 +984,8 @@ void OfflineBoot::flush_storage() {
     const auto count = std::ranges::count_if(directories_,persistent_path) +
         std::ranges::count_if(scratch_files_,[](const auto& entry) { return persistent_path(entry.first); });
     if (count > archive_entries) throw std::runtime_error("Playtest saves exceed the entry limit");
-    const auto pending = storage_ / std::format("saves-{}.tmp", host::process_id());
+    // A program that held the last pending file can have kept it from being removed.
+    const auto pending = storage_ / std::format("saves-{}-{}.tmp", host::process_id(), storage_failures_);
     std::ofstream out(pending,std::ios::binary | std::ios::noreplace);
     if (!out) throw std::runtime_error("Cannot create a playtest save archive");
     const auto word = [&](Word value) { out.write(reinterpret_cast<const char*>(&value),sizeof(value)); };
@@ -996,6 +1020,29 @@ void OfflineBoot::flush_storage() {
         throw;
     }
     storage_dirty_ = false;
+    if (storage_error_.empty()) return;
+    storage_error_.clear();
+    storage_notice_ = 0;
+    if (window_) window_->notify(Notice::success, "Saves written");
+}
+
+// The saves stay in memory when the archive cannot be written, so the title
+// goes on. The next close tries again, and so does the end of the session.
+bool OfflineBoot::commit_storage() {
+    constexpr std::uint64_t second = 10000000;
+    try { flush_storage(); }
+    catch (const std::exception& error) {
+        storage_error_ = error.what();
+        ++storage_failures_;
+        const auto now = interrupt_time();
+        storage_retry_ = now + 5 * second;
+        if (window_ && now >= storage_notice_) {
+            window_->notify(Notice::error, "Saves were not written", "The game will try again");
+            storage_notice_ = now + 60 * second;
+        }
+        return false;
+    }
+    return true;
 }
 
 void OfflineBoot::schedule() {
@@ -1732,7 +1779,9 @@ void OfflineBoot::service(unsigned ordinal, Cpu& cpu) {
                 last_io_path_ = path;
                 trace_io(cpu, ordinal, 0, 0, 0);
             }
-            if ((modified || deleted) && persistent_path(path) && !storage_writes_open()) flush_storage();
+            // Only a failed commit leaves changes behind for a close that made none.
+            if (storage_dirty_ && !storage_writes_open() &&
+                (((modified || deleted) && persistent_path(path)) || interrupt_time() >= storage_retry_)) commit_storage();
             return finish(cpu, 1, 0);
         }
         if (const auto h = handles_.find(arg(0)); h != handles_.end()) {
@@ -1794,8 +1843,8 @@ void OfflineBoot::service(unsigned ordinal, Cpu& cpu) {
     }
     case 198: { // NtFlushBuffersFile
         const auto file = files_.find(arg(0));
-        const auto result = file == files_.end() ? bad_handle : 0U;
-        if (!result && persistent_path(file->second.path)) flush_storage();
+        auto result = file == files_.end() ? bad_handle : 0U;
+        if (!result && persistent_path(file->second.path) && !commit_storage()) result = 0xC0000185; // STATUS_IO_DEVICE_ERROR
         io_status(arg(1), result);
         return finish(cpu, 2, result);
     }
@@ -2369,6 +2418,7 @@ void OfflineBoot::report(std::ostream& output, std::string_view status, std::str
         out << ",\"target_bytes\":" << (bytes.empty() ? "null" : json(hex_bytes(bytes)));
     }
     out << ",\"disc_mounted\":" << (disc_ ? "true" : "false")
+        << ",\"save_failures\":" << storage_failures_
         << ",\"start_presses\":" << start_presses_
         << ",\"confirm_presses\":" << confirm_presses_
         << ",\"b_presses\":" << b_presses_

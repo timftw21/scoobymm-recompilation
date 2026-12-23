@@ -33,6 +33,7 @@
 #include <set>
 #include <sstream>
 #include <thread>
+#include <utility>
 
 using Microsoft::WRL::ComPtr;
 using xbox_native::Bytes;
@@ -80,7 +81,7 @@ void checked(bool success,std::string_view operation) {
 }
 void checked_hr(HRESULT result,std::string_view operation) {if(FAILED(result)) throw std::runtime_error(std::format("{} (0x{:08X}).",operation,unsigned(result)));}
 std::filesystem::path utf8_path(std::string_view text) {return std::filesystem::path(std::u8string(text.begin(),text.end()));}
-std::wstring wide(std::string_view text) {return utf8_path(text).wstring();}
+std::wstring wide(std::string_view text) {return utf8_path(xbox_native::utf8_text(text)).wstring();}
 std::string text_of(const std::filesystem::path& path) {return xbox_native::path_text(path);}
 using xbox_native::same_digest;
 std::string file_digest(const std::filesystem::path& path) {xbox_native::File file(path);return xbox_native::sha256(file,0,file.size());}
@@ -142,11 +143,21 @@ void cancellation() {if(state.cancel.load()) throw std::runtime_error("Installat
 struct SetupLock {
     HANDLE handle=INVALID_HANDLE_VALUE;
     explicit SetupLock(const std::filesystem::path& root) {
-        handle=CreateFileW((root/".setup-lock").c_str(),GENERIC_READ|GENERIC_WRITE,0,nullptr,CREATE_NEW,
-            FILE_ATTRIBUTE_TEMPORARY|FILE_FLAG_DELETE_ON_CLOSE,nullptr);
+        // A power cut can leave the empty lock behind, so take it over. Only an empty
+        // regular file is ours to delete, which happens when the handle closes.
+        handle=CreateFileW((root/".setup-lock").c_str(),GENERIC_READ|DELETE,0,nullptr,OPEN_ALWAYS,
+            FILE_ATTRIBUTE_TEMPORARY|FILE_FLAG_OPEN_REPARSE_POINT,nullptr);
         if(handle==INVALID_HANDLE_VALUE) throw std::runtime_error("Another setup may be using this folder. Close it and try again.");
+        BY_HANDLE_FILE_INFORMATION info{};
+        const bool ours=GetFileType(handle)==FILE_TYPE_DISK && GetFileInformationByHandle(handle,&info) &&
+            !(info.dwFileAttributes&(FILE_ATTRIBUTE_DIRECTORY|FILE_ATTRIBUTE_REPARSE_POINT)) && !info.nFileSizeHigh && !info.nFileSizeLow;
+        FILE_DISPOSITION_INFO disposition{TRUE};
+        if(!ours || !SetFileInformationByHandle(handle,FileDispositionInfo,&disposition,sizeof(disposition))) {
+            release();throw std::runtime_error("The installation folder contains an unrelated .setup-lock file. Move it elsewhere and try again.");
+        }
     }
-    ~SetupLock() {CloseHandle(handle);}
+    ~SetupLock() {release();}
+    void release() {if(handle!=INVALID_HANDLE_VALUE) CloseHandle(std::exchange(handle,INVALID_HANDLE_VALUE));}
 };
 struct Cabinet {
     std::filesystem::path directory;const std::vector<Entry>& entries;
@@ -477,6 +488,7 @@ void uninstall(const std::filesystem::path& chosen) {
     std::set<std::filesystem::path,std::greater<>> folders;
     for(const auto& file:files) for(auto parent=file.parent_path();!parent.empty();parent=parent.parent_path()) folders.insert(parent);
     for(const auto& folder:folders) RemoveDirectoryW((root/folder).c_str());
+    lock.release(); // The open lock file would keep the installation folder from being empty.
     RemoveDirectoryW((root/"data").c_str());RemoveDirectoryW(root.c_str());
     report(1,100,"Uninstalled. Your saved games and preferences were kept.");
 }

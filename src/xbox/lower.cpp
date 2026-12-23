@@ -305,9 +305,19 @@ public:
                      << "    const auto* fp_memory=&clip_x;\n";
             }
             else if (instruction.frame_step_operand) {
-                body << "    auto step=memory.load<std::uint32_t>(fp_address);\n"
-                     << "    if (cpu.clock && cpu.clock->frame_step) step=cpu.clock->frame_step(cpu.clock->context,step);\n"
-                     << "    auto* fp_memory=&step;\n";
+                body << "    auto step=memory.load<std::uint32_t>(fp_address);\n";
+                if (instruction.frame_operand == FrameOperand::step || instruction.frame_operand == FrameOperand::square)
+                    for (int power = instruction.frame_operand == FrameOperand::square ? 2 : 1; power; --power)
+                        body << "    if (cpu.clock && cpu.clock->frame_step) step=cpu.clock->frame_step(cpu.clock->context,step);\n";
+                else if (instruction.frame_operand == FrameOperand::keep)
+                    body << "    if (cpu.clock && cpu.clock->frame_decay) step=cpu.clock->frame_decay(cpu.clock->context,step);\n";
+                else // At 30 Hz the kept part returns unchanged, and so must the authored share.
+                    body << "    if (cpu.clock && cpu.clock->frame_decay) {\n"
+                         << "        const auto keep=std::bit_cast<std::uint32_t>(1.f-std::bit_cast<float>(step));\n"
+                         << "        const auto left=cpu.clock->frame_decay(cpu.clock->context,keep);\n"
+                         << "        if (left != keep) step=std::bit_cast<std::uint32_t>(1.f-std::bit_cast<float>(left));\n"
+                         << "    }\n";
+                body << "    auto* fp_memory=&step;\n";
             } else body << "    auto* fp_memory=" << ram() << "." << (memory->actions & ZYDIS_OPERAND_ACTION_MASK_WRITE ? "access" : "read_access") << "(fp_address," << memory->size/8 << ");\n";
         }
         if (!control) {
@@ -392,6 +402,9 @@ public:
              (ins.attributes & (ZYDIS_ATTRIB_HAS_SEGMENT_FS | ZYDIS_ATTRIB_HAS_SEGMENT_GS))))
             throw std::runtime_error("Instruction prefixes need an implementation");
         body << label(instruction.address) << ": { // " << instruction.text << '\n';
+        if (instruction.frame_exit)
+            body << "    if (cpu.clock && cpu.clock->frame_due && !cpu.clock->frame_due(cpu.clock->context)) goto "
+                 << label(*instruction.frame_exit) << ";\n";
         // The panel modules call the retail HUD naming stub through HUD API slot 0x28.
         // The exception cleanup thunk at 0xCC203 also jumps here without HUD arguments.
         if (!relocatable && instruction.address == 0x48300)

@@ -8,6 +8,9 @@
 #else
 #include "embedded.h"
 #include <vkd3d_shader.h>
+#ifndef SCOOBYMM_VKD3D_PATCHES
+#define SCOOBYMM_VKD3D_PATCHES "" // Hashes of cmake/vkd3d-*.patch, which the version does not cover.
+#endif
 #endif
 #include <algorithm>
 #include <cstring>
@@ -20,9 +23,23 @@ std::filesystem::path cache_directory;
 constexpr auto max_blob = 2 * 1024 * 1024;
 using ShaderOffsets = std::array<std::uint32_t, static_cast<unsigned>(ShaderKind::count) + 1>;
 
+// Names the compiler build, so its cached bytecode is not reused after an update.
+std::string compiler_identity() {
+#ifdef _WIN32
+    const auto* image = reinterpret_cast<const std::byte*>(GetModuleHandleW(D3DCOMPILER_DLL_W));
+    if (!image) throw std::runtime_error("The HLSL compiler is not loaded");
+    const auto* headers = reinterpret_cast<const IMAGE_NT_HEADERS*>(image + reinterpret_cast<const IMAGE_DOS_HEADER*>(image)->e_lfanew);
+    return std::format("d3dcompiler {:08X} {:08X}", headers->FileHeader.TimeDateStamp, headers->OptionalHeader.SizeOfImage);
+#else
+    return std::format("{} {}", vkd3d_shader_get_version(nullptr, nullptr), SCOOBYMM_VKD3D_PATCHES);
+#endif
+}
+
 std::filesystem::path cache_file(std::string_view source, const char* profile, bool gui) {
     if (cache_directory.empty()) return {};
     std::string key = gui ? "dxbc-default-v1 " : "dxbc-strict-o3-v1 ";
+    key += compiler_identity();
+    key += ' ';
     key += profile;
     key += '\n';
     key += source;

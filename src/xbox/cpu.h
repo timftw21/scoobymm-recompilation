@@ -41,6 +41,10 @@ struct GuestClock {
     void* context = nullptr;
     std::uint64_t (*read_cycles)(void*) = nullptr;
     std::uint32_t (*frame_step)(void*, std::uint32_t authored) = nullptr;
+    // The part of a value that an authored per-frame factor leaves after this update.
+    std::uint32_t (*frame_decay)(void*, std::uint32_t authored) = nullptr;
+    // True when an original 30 Hz frame falls in the current engine update.
+    bool (*frame_due)(void*) = nullptr;
 };
 struct ExecutionDiagnostic {
     std::uint64_t remaining = 1000000, visits = 0;

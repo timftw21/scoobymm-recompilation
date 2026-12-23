@@ -154,6 +154,8 @@ struct ModuleObject {
     bool relative_relocations{};
     std::optional<Word> floor_events;
     std::set<Word> frame_step_operands;
+    std::map<Word, FrameOperand> frame_factors; // The step operands that multiply instead of add.
+    std::map<Word, Word> frame_exits; // Per-update work and the address that skips it.
     std::set<Word> data_references;
     std::set<Word> private_words;
     std::set<Word> zero_words;
@@ -174,6 +176,147 @@ Bytes slice(Bytes bytes, std::size_t offset, std::size_t size) {
         throw std::runtime_error("Truncated Xbox logic module object");
     return bytes.subspan(offset, size);
 }
+
+// Code that repeats on every engine update, authored for 30 Hz. A rule without an
+// exit scales the operand of the x87 instruction at the site. A constant operand
+// follows a two-byte opcode. A rule with an exit skips the code between both
+// offsets while no original frame is due, for counters and feedback that scaling
+// one operand cannot express. The exit is the function's own return sequence or
+// its next independent step. Every object that defines the function must match.
+// Dots stand for a relocated field. Some functions were built in several layouts:
+// among the layout rows with the same bytes, each object must match exactly one.
+struct FrameRule {
+    std::string_view function;
+    Word site;
+    std::string_view bytes;
+    float constant{};
+    Word exit{};
+    std::string_view exit_bytes{};
+    FrameOperand operand{};
+    bool layout{};
+};
+constexpr auto frame_square = FrameOperand::square, frame_keep = FrameOperand::keep, frame_approach = FrameOperand::approach;
+constexpr FrameRule frame_rules[]{
+    {"_PowerUpFUNC_Spin", 0x47, "D94034"},
+    {"_FearghostFUNC_Spin", 0x28, "D805", 0.075f},
+    {"_FearghostFUNC_Spin", 0x34, "D805", 0.02f},
+    {"_FearghostFUNC_Spin", 0x76, "D805", 0.05f},
+    // Hover phases with the same shape as _Waving.
+    {"_fireGhostBaseFUNC_Wave", 0x16, "D8863C020000"},
+    {"_fireGhostBossFUNC_Wave", 0x16, "D886B8000000"},
+    {"_zombie_baseST_ATTACK", 0x80, "D905", -0.017453292f},
+    {"_Water_BigST_BASICMOVE_LOOP", 0x43, "D805", 0.01f},
+    {"_Water_BigST_BASICMOVE_LOOP", 0x8C, "D825", 0.01f},
+    // Fuel used by the trail bike.
+    {"_trailBikeFUNC_SetGaz", 0x34, "D905", -0.22f},
+    // Fades.
+    {"_HumidFloorST_FADE_Execute", 0x43, "D825", 0.005f},
+    {"_Cell_BarsST_FADE", 0x4F, "D825", 0.03f},
+    {"_Splash_WaterHouseST_FADE_Execute", 0x46, "D825", 0.025f},
+    {"_ShrubsST_Fading_Execute", 0x3C, "D825", 0.03f},
+    {"_TeleportST_BASICMOVE_LOOP", 0x4B, "D825", 0.03f},
+    {"_TeleportST_BASICMOVE_LOOP", 0x154, "D805", 0.03f},
+    {"_ChkPntST_FLASH", 0x128, "D825", 0.75f},
+    {"_ChkPntST_FLASH", 0x13A, "D825", 0.0333333f},
+    // HUD meters and the sway of the open Tome of Doom.
+    {"_panel_baseFUNC_MoveBossMeter", 0x2C, "D905", 0.02f},
+    {"_panel_baseFUNC_MoveBossMeter", 0xBD, "D905", 0.02f},
+    {"_panel_baseFUNC_UpdateBossMeter", 0x44, "D805", 1.f/30.f},
+    {"_TomeDoomFUNC_UpdateOrientationLink", 0xDF, "D805", 0.05f},
+    {"_TomeDoomFUNC_UpdateOrientationLink", 0xEE, "D825", 0.05f},
+    // Sideways steps scale, and the count of steps before each turn keeps its pace.
+    {"_ZigZag", 0x39, "D98198010000"},
+    {"_ZigZag", 0x44, "D98198010000"},
+    {"_ZigZag", 0x18, "FF8190010000", {}, 0x1E, "39D07746"},
+    // The step of a returning wisp scales. Its speed falls by a fifth per frame.
+    {"_Wisp_baseState_Return_Execute", 0x23B, "D9839C000000"},
+    {"_Wisp_baseState_Return_Execute", 0x1E0, "D9839C000000D80D", {}, 0x20C, "D945C0"},
+    // Counted frames: turns, flickers, meter slides, the music fade and the time a
+    // hero may stand on a loose rock.
+    {"_fallingrockST_BASICMOVE_LOOP", 0x1EA, "FF4010", {}, 0x1ED, "89EC31C05DC3"},
+    {"_zombie_baseST_WANDERING_LOOP", 0x35, "83BB8401000000", {}, 0x29B, "31C08B5DC889EC5DC3"},
+    {"_zombie_baseST_SCARED_NOTHOOKED_LOOP", 0x44, "8B8184010000FF8984010000", {}, 0x9E, "31C089EC5DC3"},
+    {"_Pipes_MansionST_BASICMOVE_LOOP", 0x50, "837A1802", {}, 0x1BA, "31C08B5DD889EC5DC3"},
+    {"_PianoPuzzleST_ROTATEWHEELS_LOOP", 7, "8B0D600000008B4108FF4108", {}, 0xD6, "31C08B5DD889EC5DC3"},
+    {"_SafePuzzleST_ROTATEWHEELS_LOOP", 7, "8B0D600000008B4108FF4108", {}, 0x114, "31C08B5DD889EC5DC3"},
+    {"_WeightPuzzleST_UPDATEARROW_LOOP", 0xC, "8B421CFF421C", {}, 0xD0, "31C089EC5DC3"},
+    {"_TeleportFUNC_FlashLight", 8, "A1000000008B80AC000000", {}, 0xB9, "8D65D85B5E89EC5DC3"},
+    {"_panel_baseFUNC_MoveMetersOut", 7, "8B5D0883FB02", {}, 0x82A, "8B5DB889EC5DC3"},
+    // Its steps of 0.01 settle within 0.001 of the target. A scaled step can miss.
+    {"_panel_baseFUNC_UpdateCoolMeter", 0, "55D9EE", {}, 0x125, "C3"},
+    {"_inv_control_base_Update_Music_Volume", 7, "8B1D", {}, 0xD3, "8B5DD889EC5DC3"},
+    // Speed feedback that compares, adds and divides by constants once per frame.
+    {"_trailBikeFUNC_SetSpeed", 0xE, "83BEA000000000", {}, 0x199, "8D65C85B5E89EC5DC3"},
+    {"_mineCartFUNC_SpeedAdjust", 8, "8B353800000083BE9000000000", {}, 0x289, "8D65985B5E89EC5DC3"},
+    {"_EnemyMCartST_BASICMOVE_LOOP", 0x30, "E8", {}, 0x35, "89EC31C05DC3"},
+    // The follow camera. One share eases its height and its position, which moves at
+    // most four units per frame. The others ease the target height and field of view.
+    {"_cameraST_CAMERA_FOLLOW", 0x4FB, "D905", 0.4f, 0, {}, frame_approach},
+    {"_cameraST_CAMERA_FOLLOW", 0x7DA, "D81D", 4.f},
+    {"_cameraST_CAMERA_FOLLOW", 0x81A, "D905", 4.f},
+    {"_cameraST_CAMERA_FOLLOW", 0xAA4, "D80D", 0.1f, 0, {}, frame_approach},
+    {"_cameraST_CAMERA_FOLLOW", 0x165A, "D80D", 0.1f, 0, {}, frame_approach},
+    // Its push away from walls, and the lead that fades in front of an attractor.
+    {"_cameraST_CAMERA_FOLLOW", 0x99C, "D905", 0.9f, 0, {}, frame_keep},
+    {"_cameraST_CAMERA_FOLLOW", 0x14D8, "D905", 0.9f, 0, {}, frame_keep},
+    // Frames before the hero's movement can release an attractor.
+    {"_cameraST_CAMERA_FOLLOW", 0xE30, "A1........8D5001", {}, 0xEDC, "D905........D9C0"},
+    {"_CheckWall", 0x1A8, "D905", 0.1f, 0, {}, frame_approach},
+    {"_RotateCameraFixWithJoy", 0x11A, "D905", 0.3f, 0, {}, frame_approach},
+    {"_RotateCameraAroundTargetWithJoy", 0x3B, "D80D", 0.35f, 0, {}, frame_approach},
+    {"_RotateCameraAroundTargetWithJoy", 0x2CC, "D80D", 0.5f, 0, {}, frame_keep},
+    // Steps of 0.1 into a band that is 0.1 wide. A longer step would stop short of it.
+    {"_ChangeCameraDistanceFromTargetWithJoy", 0x121, "D905........D815", {}, 0x16A, "D905........D9EE"},
+    // The distance shrinks while walls block both sides, then recovers by a factor
+    // computed from the speed. That factor is not an operand, so its block waits.
+    {"_IsSomethingBetwinCamAndTarget", 0x41A, "D80D", 0.85f, 0, {}, frame_keep, true},
+    {"_IsSomethingBetwinCamAndTarget", 0x446, "D80D", 0.85f, 0, {}, frame_keep, true},
+    {"_IsSomethingBetwinCamAndTarget", 0x536, "A1........D905", {}, 0x5B5, "8DA508FFFFFF", {}, true},
+    {"_IsSomethingBetwinCamAndTarget", 0x562, "A1........D905", {}, 0x5E1, "8DA508FFFFFF", {}, true},
+    // Cutscene bars.
+    {"_Camera_BaseFUNC_CheckCameraMode", 0x1CA, "D88378010000", {}, 0, {}, {}, true},
+    {"_Camera_BaseFUNC_CheckCameraMode", 0x1B6, "D88378010000", {}, 0, {}, {}, true},
+    {"_Camera_BaseFUNC_CheckCameraMode", 0x354, "D8A378010000", {}, 0, {}, {}, true},
+    {"_Camera_BaseFUNC_CheckCameraMode", 0x340, "D8A378010000", {}, 0, {}, {}, true},
+    // A panicking hero turns by a signed step until the chosen angle is used up.
+    {"_heroST_Panic_Loop", 0x52D, "D825", 0.262f, 0, {}, {}, true},
+    {"_heroST_Panic_Loop", 0x535, "D825", 0.262f, 0, {}, {}, true},
+    {"_heroST_Panic_Loop", 0x539, "D825", 0.262f, 0, {}, {}, true},
+    {"_heroST_Panic_Loop", 0x43B, "D825", 0.262f, 0, {}, {}, true},
+    {"_heroST_Panic_Loop", 0x443, "D825", 0.262f, 0, {}, {}, true},
+    {"_heroST_Panic_Loop", 0x447, "D825", 0.262f, 0, {}, {}, true},
+    {"_heroST_Panic_Loop", 0x555, "D98380030000", {}, 0, {}, {}, true},
+    {"_heroST_Panic_Loop", 0x55D, "D98380030000", {}, 0, {}, {}, true},
+    {"_heroST_Panic_Loop", 0x561, "D98380030000", {}, 0, {}, {}, true},
+    {"_heroST_Panic_Loop", 0x463, "D98380030000", {}, 0, {}, {}, true},
+    {"_heroST_Panic_Loop", 0x46B, "D98380030000", {}, 0, {}, {}, true},
+    {"_heroST_Panic_Loop", 0x46F, "D98380030000", {}, 0, {}, {}, true},
+    // The pull of the open tome, and the ghost that trails its beam.
+    {"_FixPourNePasTomberDansLeMur", 0xF0, "D905", 0.6f, 0, {}, frame_approach},
+    {"_FixPourNePasTomberDansLeMur", 0x2F8, "D905", 0.4f, 0, {}, frame_keep},
+    // It compares the squared distance moved in one update to tell a dragged hero.
+    {"_FixPourNePasTomberDansLeMur", 0x523, "D905", 0.001f, 0, {}, frame_square},
+    // Turns toward the hero, a sweep between two limits, and a released wisp's delay.
+    {"_fireGhostBaseST_AttackPreparation_Execute", 0x5A, "D986C8010000"},
+    {"_fireGhostBossST_AttackPreparation_Execute", 0x41, "D94170"},
+    {"_BoatRadarST_SCANNING", 0x11F, "D86314"},
+    {"_BoatRadarST_SCANNING", 0x14B, "D84314"},
+    {"_BoatRadarST_SCANNING", 0x20A, "D80D", 3.f},
+    {"_Wisp_baseState_Released_Exectute", 0x21, "D805", -0.4f},
+    // Friction of a thrown railing, 0.04 from its data, on two speeds and its pitch.
+    // It acts twice on the speeds while the railing is flat.
+    {"_Railing_BaseST_BEEN_THROWN_LOOP", 0x75, "D8483C", {}, 0, {}, frame_approach},
+    {"_Railing_BaseST_BEEN_THROWN_LOOP", 0x88, "D8483C", {}, 0, {}, frame_approach},
+    {"_Railing_BaseST_BEEN_THROWN_LOOP", 0x169, "D8483C", {}, 0, {}, frame_approach},
+    {"_Railing_BaseST_BEEN_THROWN_LOOP", 0x17C, "D8483C", {}, 0, {}, frame_approach},
+    {"_Railing_BaseST_BEEN_THROWN_LOOP", 0x1EB, "D8483C", {}, 0, {}, frame_approach},
+    // Pipes that stop on an exact angle, and the frames before a level change.
+    {"_Pipes_Rotating_BaseST_ROTATEPIPES_LOOP", 0x1E, "A1........8B4064", {}, 0x1D4, "8B5DD831C089EC5DC3"},
+    {"_scoreboardST_LEAVING_LEVEL", 0xC, "8B82E80000008D4801", {}, 0x9B, "89EC31C05DC3"},
+};
+static_assert(std::ranges::all_of(frame_rules, [](const FrameRule& rule) {
+    return rule.operand == FrameOperand::step || (rule.constant >= 0 && rule.constant < 1);
+}));
 
 ModuleObject read_module(Bytes object, std::string_view name) {
     if (u16(object, 0) != 0x14C || u16(object, 2) != 1 || u16(object, 16) ||
@@ -229,6 +372,27 @@ ModuleObject read_module(Bytes object, std::string_view name) {
                     hex_bytes(slice(section,rotate,5))=="8B4278FFD0")
                     module.frame_step_operands.insert(angle);
             }
+            std::map<std::string_view, unsigned> layouts;
+            for (const auto& rule : frame_rules) {
+                if (spelling != rule.function) continue;
+                const auto site = value + rule.site;
+                const auto matches = [&](Word at, std::string_view bytes) {
+                    return at + bytes.size() / 2 <= section.size() &&
+                        std::ranges::equal(hex_bytes(slice(section, at, bytes.size() / 2)), bytes,
+                                           [](char original, char expected) { return expected == '.' || original == expected; });
+                };
+                const bool matched = matches(site, rule.bytes) && (!rule.exit || matches(value + rule.exit, rule.exit_bytes)) &&
+                    (!rule.constant || u32(section, u32(section, site + 2)) == std::bit_cast<Word>(rule.constant));
+                if (rule.layout) layouts[rule.bytes] += matched;
+                else if (!matched)
+                    throw std::runtime_error("Unverified per-update code in " + std::string(spelling) + " at " + hex32(site));
+                if (!matched) continue;
+                if (rule.exit) module.frame_exits.emplace(site, value + rule.exit);
+                else module.frame_step_operands.insert(site);
+                if (rule.operand != FrameOperand::step) module.frame_factors.emplace(site, rule.operand);
+            }
+            if (std::ranges::any_of(layouts, [](const auto& site) { return site.second != 1; }))
+                throw std::runtime_error("Unknown layout of " + std::string(spelling));
             if (spelling == "_" + std::string(name) + "Register") module.exports.emplace_back(value, logic_register_call);
             if (spelling == "_" + std::string(name) + "Constructor") module.exports.emplace_back(value, logic_constructor_call);
             if (spelling == "_" + std::string(name) + "Destructor") module.destructor = value;
@@ -870,6 +1034,13 @@ GeneratedModules generate_modules(const Path& disc, const Xbe& image, const Deco
                     auto fn = module_function(address, module, decoder);
                     for (const auto site:module.frame_step_operands)
                         if (auto it=fn.instructions.find(site);it!=fn.instructions.end()) it->second.frame_step_operand=true;
+                    for (const auto [site,operand]:module.frame_factors)
+                        if (auto it=fn.instructions.find(site);it!=fn.instructions.end()) it->second.frame_operand=operand;
+                    for (const auto [site,exit]:module.frame_exits)
+                        if (auto it=fn.instructions.find(site);it!=fn.instructions.end()) {
+                            if (!fn.instructions.contains(exit)) throw std::runtime_error("Missing frame exit at "+hex32(exit));
+                            it->second.frame_exit=exit;
+                        }
                     const auto& flow = sources.emplace(address,trace_call_sources(fn,module.relocations)).first->second;
                     std::map<Word,const CallSource*> origins;
                     for (const auto& call : flow.calls) {
@@ -1875,7 +2046,18 @@ private:
                 };
                 if (cpp) {
                     const Word states=image.data_word(table+4), unwind=image.data_word(table+8);
-                    if (image.data_word(table)!=0x19930520 || states>256 || image.data_word(table+12))
+                    // One record has a try block, with a single catch-all handler. It covers
+                    // states 0 to 4 of 0x138D56. 0xBAC86 rejects the continuation after it.
+                    const bool caught=table==0x15cb88;
+                    if (caught) {
+                        constexpr std::array<Word,9> words{0,0,0,0x138edc, 0,4,5,1,0x15cb64};
+                        for (Word i=0;i<words.size();++i) if (image.data_word(0x15cb64+4*i)!=words[i])
+                            throw std::runtime_error("Unverified try block at "+hex32(table));
+                        add(0xbf435,words[3]);
+                    }
+                    // The file omits the zero words at the end of .rdata, in the last record.
+                    if (image.data_word(table)!=0x19930520 || states>256 || image.initial_word(table+12).value_or(0)!=Word(caught) ||
+                        (caught && image.data_word(table+16)!=0x15cb74))
                         throw std::runtime_error("Unsupported C++ exception map at "+hex32(table));
                     for (Word i=0;i<states;++i) add(0xbf435,image.data_word(unwind+8*i+4));
                 } else {
@@ -1901,6 +2083,16 @@ private:
                     throw std::runtime_error("Invalid callback producer at " + hex32(instruction.address));
                 it->second=static_cast<Word>(op.imm.value.u);
                 pending.push_back({it->second,owner,true});
+            }
+            // An exception frame names its handler thunk, MOV EAX,FuncInfo / JMP 0xBACE6,
+            // in a PUSH or in the MOV EAX before the shared prolog.
+            for (const auto& op:std::span(instruction.operands).first(instruction.decoded.operand_count_visible)) {
+                if (op.type!=ZYDIS_OPERAND_TYPE_IMMEDIATE || op.size!=32 || op.imm.is_relative) continue;
+                const auto value=static_cast<Word>(op.imm.value.u);
+                if (!file_backed_code(image,value)) continue;
+                const auto thunk=code.window(value,10);
+                if (thunk.size()==10 && thunk[0]==std::byte{0xb8} && thunk[5]==std::byte{0xe9} &&
+                    value+10+u32(thunk,6)==0xbace6) pending.push_back({value,value,true});
             }
             const auto category = instruction.decoded.meta.category;
             if (category == ZYDIS_CATEGORY_CALL || category == ZYDIS_CATEGORY_COND_BR || category == ZYDIS_CATEGORY_UNCOND_BR) {
@@ -1948,7 +2140,7 @@ private:
             for (const auto [address, length] : unit.rows) follow(decoder.decode(address, code.read(address, length)), owner);
         }
         // Each recovery starts at a verified direct edge and ends where decoded control flow ends or rejoins the map.
-        constexpr std::size_t instruction_limit = 4096;
+        constexpr std::size_t instruction_limit = 8192;
         std::size_t added = 0;
         std::set<Word> rejected;
         std::set<Word> guarded_tables;
@@ -2109,14 +2301,14 @@ private:
                 continue;
             }
             auto after = std::ranges::upper_bound(map.ranges, start, {}, &analysis_map::Range::first);
-            if (registration && after != map.ranges.end() && after->first < end &&
+            if ((registration || data_slot) && after != map.ranges.end() && after->first < end &&
                 after->entry == after->first && after->last < end &&
                 std::ranges::count(map.ranges, after->entry, &analysis_map::Range::entry) == 1) {
                 for (auto pc = start; pc < after->entry;) {
                     const auto instruction = decoder.decode(pc, code.read(pc, std::min(end - pc, 15U)));
                     pc += instruction.decoded.length;
                     if (pc <= after->entry) continue;
-                    // The apparent entry starts within an instruction of the registered callback.
+                    // The apparent entry starts within an instruction of the recovered callback.
                     for (const auto [address, length] : units.at(after->entry).rows) {
                         starts.erase(std::ranges::lower_bound(starts, address));
                     }
@@ -2302,6 +2494,7 @@ struct VirtualTables {
     std::map<Word,Word> words;  // aligned address -> code address
     std::set<Word> callable;    // the compiled routines among those code addresses
     std::set<Word> starts;      // run positions named by an instruction operand
+    std::vector<std::pair<Word,Site>> issues; // uncompiled words of a table that an instruction stores, by function
     std::vector<Word> slot(Word offset) const {
         std::set<Word> targets;
         if (offset%4 || offset>0x1000) return {};
@@ -2343,6 +2536,16 @@ VirtualTables virtual_tables(const Program& program, Xbe& image, CodeCache& code
             else if (op.type==ZYDIS_OPERAND_TYPE_MEMORY && ins.decoded.mnemonic==ZYDIS_MNEMONIC_LEA) value=static_cast<Word>(op.mem.disp.value);
             if (result.words.contains(value)) result.starts.insert(value);
         }
+        // A constant can look like a table. The first word of a real one is compiled.
+        const auto& src=ins.operands[1];
+        if (ins.decoded.mnemonic!=ZYDIS_MNEMONIC_MOV || ins.operands[0].type!=ZYDIS_OPERAND_TYPE_MEMORY ||
+            src.type!=ZYDIS_OPERAND_TYPE_IMMEDIATE || src.size!=32) continue;
+        auto at=result.words.find(static_cast<Word>(src.imm.value.u));
+        if (at==result.words.end() || !result.callable.contains(at->second)) continue;
+        for (Word cell=at->first;at!=result.words.end() && at->first==cell;++at,cell+=4)
+            if (!result.callable.contains(at->second))
+                result.issues.push_back({entry,{address,hex_bytes(Bytes(ins.bytes).first(length)),"table_word",
+                    "Routine table word "+hex32(cell)+" names uncompiled code at "+hex32(at->second),{}}});
     }
     return result;
 }
@@ -2897,7 +3100,8 @@ void bind_callback_sources(std::map<Word,Function>& functions, Program& program,
     std::map<Word,std::pair<Instruction*,Site*>> pending;
     for (auto& [entry,fn]:functions) {
         for (auto& site:program.units.at(entry).bindings)
-            if (site.kind=="runtime_dispatch")
+            // A field at a small offset can look like a method of a routine table.
+            if (site.kind=="runtime_dispatch" || site.kind=="virtual_slot")
                 pending.emplace(site.address,std::pair{&fn.instructions.at(site.address),&site});
     }
     for (const auto& rule:xbe_callbacks) {
@@ -2955,7 +3159,20 @@ void bind_callback_sources(std::map<Word,Function>& functions, Program& program,
         return pc>=0x112d80 && pc<0x125e00 &&
             (offset==0x15dc || offset==0x190 || offset==0x848 || offset==0x18c || offset==0x401a88);
     };
+    std::map<Word,std::set<Word>> classifiers; // dispatcher -> first word of each table
     for (const auto& [entry,fn]:functions) for (const auto& [pc,ins]:fn.instructions) {
+        if (ins.decoded.mnemonic==ZYDIS_MNEMONIC_MOV && ins.operands[0].type==ZYDIS_OPERAND_TYPE_REGISTER &&
+            ins.operands[0].reg.value==ZYDIS_REGISTER_EDX && ins.operands[1].type==ZYDIS_OPERAND_TYPE_IMMEDIATE) {
+            // The CRT math entries jump to a shared dispatcher with their table in EDX.
+            auto next=pc+ins.decoded.length;
+            for (unsigned i=0;i<2;++i) {
+                const auto jump=decoder.decode(next,code.window(next,ZYDIS_MAX_INSTRUCTION_LENGTH));
+                if (jump.decoded.mnemonic!=ZYDIS_MNEMONIC_JMP || !jump.target()) break;
+                next=*jump.target();
+            }
+            if (next==0xc23c2 || next==0xc2384)
+                classifiers[next==0xc23c2 ? 0xc080d : 0xc0899].insert(static_cast<Word>(ins.operands[1].imm.value.u)+0x10);
+        }
         for (const auto& op:std::span(ins.operands).first(ins.decoded.operand_count_visible)) {
             if (op.type!=ZYDIS_OPERAND_TYPE_MEMORY || !(op.actions & ZYDIS_OPERAND_ACTION_MASK_WRITE)) continue;
             const auto disp=static_cast<Word>(op.mem.disp.value);
@@ -2963,6 +3180,11 @@ void bind_callback_sources(std::map<Word,Function>& functions, Program& program,
                 (device_field(pc,disp) && op.mem.base!=ZYDIS_REGISTER_ESP))
                 writers[disp].insert(pc);
         }
+    }
+    for (const auto& rule:xbe_callbacks) if (const auto found=classifiers.find(*rule.sites.begin());found!=classifiers.end()) {
+        std::set<Word> tables;
+        for (const auto& range:rule.words) tables.insert(range.begin);
+        if (tables!=found->second) throw std::runtime_error("Incomplete classification tables at "+hex32(found->first));
     }
     const auto require_writers=[&](Word offset,std::set<Word> expected) {
         if (writers[offset]!=expected) throw std::runtime_error("Unexpected callback stores at "+hex32(offset));
@@ -3004,7 +3226,9 @@ void bind_callback_sources(std::map<Word,Function>& functions, Program& program,
             const auto it=pending.find(pc);
             if (it==pending.end()) throw std::runtime_error("Missing or duplicate callback site "+hex32(pc));
             auto [ins,site]=it->second;
+            ins->allowed_targets.clear();
             ins->reject_transfer=true;
+            site->targets.clear();
             site->kind="uninstalled_callback";
             site->reason=reason;
             pending.erase(it);
@@ -3167,6 +3391,7 @@ int recompile_xbe(const Path& input, const Path& maps, const Path& output, bool 
     std::map<Word, Function> built;
     for (auto& [entry, unit] : program.units)
         built.emplace(entry, build_function(entry, unit, program, jumps, image, code, decoder, tables));
+    for (const auto& [entry, issue] : tables.issues) program.units.at(entry).sites.push_back(issue);
     bind_flow_sites(built, program.units, program, image, xbe_flow(built, program, image), code);
     bind_callback_sources(built,program,image,code,decoder);
     // The rest are bounded only by address: an XBE routine whose address appears in

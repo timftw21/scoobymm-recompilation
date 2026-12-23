@@ -26,6 +26,8 @@ private:
 std::uint32_t u32(Bytes bytes, std::size_t offset);
 std::uint16_t u16(Bytes bytes, std::size_t offset);
 std::string path_text(const std::filesystem::path&);
+// Error text as UTF-8. Windows writes its own part in the ANSI code page.
+std::string utf8_text(std::string_view text);
 std::string json(std::string_view text);
 std::string hex32(std::uint32_t value);
 std::string hex_bytes(Bytes bytes);

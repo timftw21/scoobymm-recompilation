@@ -138,7 +138,7 @@ Press **Esc**, the controller **Guide** button, or **Back** and **Start** togeth
 - **Game Files:** Select and validate the XISO and executable.
 - **General:** Set a custom frame-rate limit up to 1000 Hz, and toggle the frame-rate display.
 - **Controls:** Rebind each Xbox control to a key and a controller input.
-- **Diagnostics:** Capture a frame or record performance. Both are saved in `build/captures`.
+- **Diagnostics:** Capture a frame or record performance. Both are saved in `build/captures`, or in the data folder's `captures` with the AppImage.
 
 Use **Restore defaults** to reset everything except the game files. During play, **Restart game** starts the game again from its opening and **Exit game** closes it; both ask first, because progress since your last save is lost.
 

@@ -61,9 +61,21 @@ std::string path_text(const std::filesystem::path& path) {
     return {reinterpret_cast<const char*>(text.data()), text.size()};
 }
 
+std::string utf8_text(std::string_view text) {
+#ifdef _WIN32
+    const auto size = static_cast<int>(text.size());
+    if (size && !MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, text.data(), size, nullptr, 0)) {
+        std::wstring wide(text.size(), L'\0'); // An ANSI character never needs more than one unit per byte.
+        wide.resize(MultiByteToWideChar(CP_ACP, 0, text.data(), size, wide.data(), size));
+        return path_text(wide);
+    }
+#endif
+    return std::string(text);
+}
+
 std::string json(std::string_view text) {
     std::string result = "\"";
-    for (unsigned char c : text) {
+    for (unsigned char c : utf8_text(text)) {
         switch (c) {
         case '"': result += "\\\""; break;
         case '\\': result += "\\\\"; break;

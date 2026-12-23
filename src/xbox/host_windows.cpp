@@ -32,6 +32,15 @@ void append_argument(std::wstring& line, std::wstring_view argument) {
     line.append(slashes * 2, L'\\');
     line += L'"';
 }
+// Backup, sync and antivirus programs hold a new or changed file for a moment.
+template<class Operation> void retry(const char* name, Operation operation) {
+    for (unsigned attempt = 0; !operation(); ++attempt) {
+        const auto error = GetLastError();
+        if (attempt == 10 || (error != ERROR_ACCESS_DENIED && error != ERROR_SHARING_VIOLATION))
+            throw std::system_error(static_cast<int>(error), std::system_category(), name);
+        Sleep(20);
+    }
+}
 std::uint64_t ticks(FILETIME value) { return (std::uint64_t{value.dwHighDateTime} << 32) | value.dwLowDateTime; }
 }
 
@@ -65,14 +74,36 @@ std::optional<UtcFields> utc_fields(std::uint64_t time) {
 }
 void sleep_milliseconds(unsigned milliseconds) { Sleep(milliseconds); }
 void replace_file(const std::filesystem::path& pending, const std::filesystem::path& target) {
-    if (!MoveFileExW(pending.c_str(), target.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH))
-        fail("Replacing the file");
+    // A renamed file's contents can still be in the cache, so write them out first.
+    HANDLE file = INVALID_HANDLE_VALUE;
+    retry("Opening the pending file", [&] {
+        file = CreateFileW(pending.c_str(), GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
+                           OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+        return file != INVALID_HANDLE_VALUE;
+    });
+    const bool flushed = FlushFileBuffers(file);
+    const auto flush_error = GetLastError();
+    CloseHandle(file);
+    if (!flushed) throw std::system_error(static_cast<int>(flush_error), std::system_category(), "Flushing the pending file");
+    retry("Replacing the file", [&] {
+        return MoveFileExW(pending.c_str(), target.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH) != 0;
+    });
 }
 bool LockFile::open(const std::filesystem::path& path) {
     close();
-    const auto lock = CreateFileW(path.c_str(), GENERIC_READ | GENERIC_WRITE | DELETE, 0, nullptr, CREATE_NEW,
-                                  FILE_ATTRIBUTE_NORMAL | FILE_FLAG_DELETE_ON_CLOSE, nullptr);
+    // A power cut leaves an empty file that nobody holds, so take that over.
+    // Any other file, folder or link with this name is not ours to delete.
+    const auto lock = CreateFileW(path.c_str(), GENERIC_READ | GENERIC_WRITE | DELETE, 0, nullptr, OPEN_ALWAYS,
+                                  FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
     if (lock == INVALID_HANDLE_VALUE) return false;
+    BY_HANDLE_FILE_INFORMATION held{};
+    FILE_DISPOSITION_INFO remove{TRUE};
+    if (!GetFileInformationByHandle(lock, &held) || held.nFileSizeHigh || held.nFileSizeLow ||
+        (held.dwFileAttributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT)) ||
+        !SetFileInformationByHandle(lock, FileDispositionInfo, &remove, sizeof(remove))) {
+        CloseHandle(lock);
+        return false;
+    }
     handle_ = reinterpret_cast<std::intptr_t>(lock);
     return true;
 }

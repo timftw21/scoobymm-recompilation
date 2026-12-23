@@ -104,8 +104,10 @@ std::string pad_name(PadInput input) {
 }
 }
 
-SettingsMenu::SettingsMenu(SDL_Window* window, Renderer& renderer, PlayerSettings& settings, std::filesystem::path file)
-    : window_(window), renderer_(renderer), settings_(settings), file_(std::move(file)), custom_rate_(settings.refresh_rate) {
+SettingsMenu::SettingsMenu(SDL_Window* window, Renderer& renderer, PlayerSettings& settings, std::filesystem::path file,
+                           std::filesystem::path captures)
+    : window_(window), renderer_(renderer), settings_(settings), file_(std::move(file)), captures_(captures.make_preferred()),
+      custom_rate_(settings.refresh_rate) {
     IMGUI_CHECKVERSION();
     ImGui::CreateContext();
     auto& io = ImGui::GetIO();
@@ -390,7 +392,7 @@ bool SettingsMenu::media_page(bool playing) {
         catch (const std::exception& failure) { media_ = Media::failed; media_error_ = failure.what(); }
     }
     if (media_ == Media::verified) status_line(success_color, "The disc and executable match the supported release.");
-    else if (media_ == Media::failed) status_line(error_color, media_error_);
+    else if (media_ == Media::failed) status_line(error_color, utf8_text(media_error_));
     else if (!playing) status_line(ImGui::GetStyleColorVec4(ImGuiCol_TextDisabled), "Not validated yet.");
     return changed;
 }
@@ -429,7 +431,18 @@ void SettingsMenu::confirm_dialog() {
 
 bool SettingsMenu::draw(bool playing, DiagnosticKeys& keys, bool measuring) {
     auto& s = settings_;
-    if (visible != shown_) { shown_ = visible; custom_rate_ = s.refresh_rate; capture_ = {}; }
+    auto& io = ImGui::GetIO();
+    const bool opening = visible && !shown_;
+    if (visible != shown_) { shown_ = visible; custom_rate_ = s.refresh_rate; capture_ = {}; SDL_CaptureMouse(false); }
+    if (opening) {
+        // ImGui missed the releases and pointer moves made while settings were closed.
+        float x, y;
+        SDL_GetMouseState(&x, &y);
+        io.ClearEventsQueue();
+        io.ClearInputKeys();
+        io.ClearInputMouse();
+        io.AddMousePosEvent(x, y);
+    }
     if (capture_.control >= 0 && SDL_GetTicksNS() >= capture_.until) capture_ = {};
     if (std::exchange(bindings_changed_, false)) {
         try { s.save(file_); }
@@ -441,9 +454,11 @@ bool SettingsMenu::draw(bool playing, DiagnosticKeys& keys, bool measuring) {
     const bool noticing = !notice_.empty() && SDL_GetTicksNS() < notice_until_;
     if (!visible && !s.show_fps && !noticing) return false;
     // The game hides an idle pointer while settings are closed.
-    auto& io = ImGui::GetIO();
     if (visible) io.ConfigFlags &= ~ImGuiConfigFlags_NoMouseCursorChange;
     else io.ConfigFlags |= ImGuiConfigFlags_NoMouseCursorChange;
+    // A button already held as settings open does not press the focused control.
+    if (opening) io.ConfigFlags &= ~ImGuiConfigFlags_NavEnableGamepad;
+    else io.ConfigFlags |= ImGuiConfigFlags_NavEnableGamepad;
     block_gamepad_navigation();
     ImGui_ImplDX11_NewFrame();
     ImGui_ImplSDL3_NewFrame();
@@ -505,10 +520,10 @@ bool SettingsMenu::draw(bool playing, DiagnosticKeys& keys, bool measuring) {
                 if (ImGui::Button("Capture frame (F8)")) keys.capture = true;
                 if (ImGui::Button(measuring ? "Stop recording (F9)" : "Record performance (F9)")) keys.toggle_performance = true;
                 ImGui::EndDisabled();
-                ImGui::TextWrapped("Captures and performance recordings are saved in build/captures.");
+                ImGui::TextWrapped("Captures and performance recordings are saved in %s.", path_text(captures_).c_str());
                 break;
             }
-            if (!message.empty()) ImGui::TextWrapped("%s", message.c_str());
+            if (!message.empty()) ImGui::TextWrapped("%s", utf8_text(message).c_str());
         } catch (const std::exception& error) { message = error.what(); }
         ImGui::EndChild();
         ImGui::PushStyleColor(ImGuiCol_Button, title_gold);
@@ -576,7 +591,7 @@ bool SettingsMenu::draw(bool playing, DiagnosticKeys& keys, bool measuring) {
         ImGui::SetNextWindowBgAlpha(.75f);
         ImGui::Begin("Notice",nullptr,ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_AlwaysAutoResize |
                     ImGuiWindowFlags_NoInputs | ImGuiWindowFlags_NoNav | ImGuiWindowFlags_NoFocusOnAppearing);
-        ImGui::TextUnformatted(notice_.c_str());
+        ImGui::TextUnformatted(utf8_text(notice_).c_str());
         ImGui::End();
     }
     ImGui::Render();

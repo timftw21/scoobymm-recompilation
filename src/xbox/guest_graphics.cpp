@@ -412,6 +412,21 @@ void GuestGraphics::draw_widget(Word widget) {
     else hud_markers_.push_back({address,side,hud_art,title_backdrop});
 }
 
+// The effect at 0x452C0 clamps its coordinates in a copy of the display to
+// texel 0.98 * 640. It fills that cell once, after setting a flag (0x4550A), and
+// nothing else reads it. Past the 4:3 picture the same texel has a wider coordinate.
+void GuestGraphics::limit_screen_copy() {
+    constexpr Word limit = 0x01EF56F8, initialized = 0x01EF56FC;
+    if (!(memory_.load<Word>(initialized) & 1)) return;
+    const auto widened = [](AspectRatio aspect) {
+        return std::bit_cast<Word>(320.f + (640.f * 0.98f - 320.f) * aspect_widening(aspect));
+    };
+    const auto current = memory_.load<Word>(limit), wanted = widened(presentation_aspect_);
+    if (current != wanted && (current == widened(AspectRatio::standard) || current == widened(AspectRatio::wide) ||
+                              current == widened(AspectRatio::ultrawide)))
+        memory_.store(limit, wanted);
+}
+
 void GuestGraphics::submit() {
     const auto flags = memory_.load<Word>(device + 8);
     const auto end = memory_.load<Word>(device + ((flags & 4) ? 0x358 : 0));
@@ -430,6 +445,7 @@ void GuestGraphics::submit() {
             }
         }
         gpu_->widescreen_buffers(colors, aspect_narrowing(presentation_aspect_));
+        limit_screen_copy();
         submitting_ = true;
         if (diagnostics_) diagnostics_->begin_gpu_work();
         gpu_->submit(cursor_, end,hud_markers_);

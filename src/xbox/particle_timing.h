@@ -58,4 +58,36 @@ private:
     double phase_{};
     unsigned ticks_{};
 };
+
+// Some object callbacks count their updates, such as a zombie's turn of 30 to
+// 120 steps of one degree. They run only on updates that hold an original 30 Hz
+// frame, so their counters, end tests and random choices keep the Xbox pace.
+class FrameCadence {
+public:
+    bool due(const Memory& memory, bool original_rate) {
+        const auto engine = memory.load<std::uint32_t>(0x01EED350);
+        if (original_rate || !engine) {
+            engine_ = 0;
+            return true;
+        }
+        const auto frame = memory.load<std::uint32_t>(engine + 0x298);
+        if (engine != engine_ || frame != frame_) {
+            // Callbacks can skip updates, such as a rock that counts only while a
+            // hero touches it, so the phase carries over a gap.
+            if (engine != engine_) phase_ = 0;
+            engine_ = engine;
+            frame_ = frame;
+            // 0x1855F stores the elapsed seconds of this update, at most 50 ms.
+            // An update longer than a frame still runs the callback once.
+            phase_ += static_cast<double>(std::bit_cast<float>(memory.load<std::uint32_t>(engine + 0x290))) * 30;
+            due_ = phase_ >= 1;
+            phase_ -= static_cast<unsigned>(phase_);
+        }
+        return due_;
+    }
+private:
+    std::uint32_t engine_{}, frame_{};
+    double phase_{};
+    bool due_ = true;
+};
 }

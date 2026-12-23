@@ -19,7 +19,8 @@ std::uint64_t file_write_time(const std::filesystem::path&);
 struct UtcFields { std::uint16_t year, month, weekday, day, hour, minute, second, millisecond; };
 std::optional<UtcFields> utc_fields(std::uint64_t file_time);
 void sleep_milliseconds(unsigned);
-// Replaces target with pending, flushing it first. Throws std::system_error.
+// Replaces target with pending, flushing it first. Windows waits briefly for
+// another program that has either file open. Throws std::system_error.
 void replace_file(const std::filesystem::path& pending, const std::filesystem::path& target);
 // Holds an exclusive lock on a file that disappears with its last holder.
 class LockFile {

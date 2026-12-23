@@ -151,7 +151,7 @@ struct Expected { Word spec, text; };
 struct Layout {
     Kind kind{};
     Word specs{}, spec_size{}, selectors{};
-    Word local_data{}, global_data{}, hud{}, sound{}, extra{}, game_obj{}, input{};
+    Word local_data{}, hud{}, sound{}, extra{}, game_obj{}, input{};
     Word show_main_choices{}, set_prompts{}, draw_new_menu{};
     // Local data fields.
     Word handles{}, selection{}, current{}, last{}, selector{}, input_timer{}, lock{};
@@ -164,7 +164,7 @@ constexpr std::array<Expected, 7> title_expected{{{0x15, 0x13B}, {0x16, 0x13C}, 
                                               {0x6E, 0x2F}, {0x6F, 0x32}, {0x71, 0x31}}};
 constexpr std::array<Expected, 6> pause_expected{{{0x09, 0x25}, {0x0A, 0x27}, {0x15, 0x2F}, {0x16, 0x32}, {0x18, 0x34}, {0x1A, 0x39}}};
 // The title's art and Options backdrops.
-constexpr Word title_art = 0x11, backdrop = 0x12, backdrop2 = 0x13, controller_lost = 0x3BC;
+constexpr Word title_art = 0x11, backdrop = 0x12, backdrop2 = 0x13;
 constexpr Word pause_selector = 0x06;
 // The pause panel's input sets and states, and its prompt window with the
 // "back" text the pause menu shows.
@@ -211,7 +211,6 @@ std::optional<Layout> resolve(const CompiledModule& module) {
         l.spec_size = 0x70;
         l.selectors = at("_goPauseSelectorInfo");
         l.local_data = at("_pPanelLocalData");
-        l.global_data = at("_pPanelGlobalData");
         l.extra = at("_pExtra");
         l.sound = at("_pSound");
         l.hud = at("_pHud");
@@ -233,6 +232,7 @@ std::optional<Layout> resolve(const CompiledModule& module) {
         l.selection = 0x380;
         l.current = 0x384;
         l.input_timer = 0x3A8;
+        l.lock = 0x3BC;
         l.stick = .33f;
     } else if (module_symbol(symbols, "_goPauseWindowsSpecsBase")) {
         l.kind = Kind::pause;
@@ -240,7 +240,6 @@ std::optional<Layout> resolve(const CompiledModule& module) {
         l.spec_size = 0x60;
         l.selectors = at("_goPauseSelectorInfo");
         l.local_data = at("_pLocalData_BasePanel");
-        l.global_data = at("_pGlobalData_BasePanel");
         l.sound = at("_pSound");
         l.hud = at("_pHud");
         l.game_obj = at("_pGameObj");
@@ -463,8 +462,11 @@ struct RecompOptions::Impl {
         const int current = r.get(host.settings);
         const auto found = std::ranges::find(r.choices, current, &Choice::value);
         if (found != r.choices.end()) return *found;
-        // A setting outside the listed choices shows the nearest one.
-        return *std::ranges::min_element(r.choices, {}, [&](const Choice& c) { return std::abs(c.value - current); });
+        // A setting outside the listed choices shows the nearest one. Unlimited
+        // is stored as 0, which is not close to a low rate.
+        return *std::ranges::min_element(r.choices, {}, [&](const Choice& c) {
+            return c.text == "unlimited" ? INT32_MAX : std::abs(c.value - current);
+        });
     }
     Word value_name(const Row& r) const { return value_text.at(choice(r).text); }
     void refresh() {
@@ -582,10 +584,7 @@ struct RecompOptions::Impl {
     bool settling() const { return std::chrono::steady_clock::now() - settled < std::chrono::milliseconds(250); }
     bool on_menu() const { return local_field(layout->current) == specs->menu; }
     // A message box or a missing controller owns the input.
-    bool modal() const {
-        if (layout->kind == Kind::title) return load(load(base + layout->global_data) + controller_lost) != 0;
-        return local_field(layout->lock) != 0;
-    }
+    bool modal() const { return local_field(layout->lock) != 0; }
 
     // ---- Callbacks -------------------------------------------------------
     void finish() {

@@ -96,9 +96,8 @@ std::vector<float> decode_audio(AudioFormat format,std::span<const std::byte> da
 Audio::Audio(bool output,float gain) {
     if(!std::isfinite(gain) || gain<0 || gain>1) throw std::runtime_error("Audio gain must be 0..1");
     if(!output) return;
-    if(!SDL_InitSubSystem(SDL_INIT_AUDIO)) throw std::runtime_error(SDL_GetError());
     const SDL_AudioSpec specification{SDL_AUDIO_F32,2,48000};
-    stream_=SDL_OpenAudioDeviceStream(SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK,&specification,
+    const SDL_AudioStreamCallback callback=
         [](void* context,SDL_AudioStream* stream,int additional,int) {
             auto& audio=*static_cast<Audio*>(context);
             std::array<float,1024> buffer{};
@@ -126,8 +125,23 @@ Audio::Audio(bool output,float gain) {
                     if(ns>frames*1000000000ULL/48000) audio.overruns_.fetch_add(1,std::memory_order_relaxed);
                 }
             }
-        },this);
-    if(!stream_) {const std::string error=SDL_GetError();SDL_QuitSubSystem(SDL_INIT_AUDIO);throw std::runtime_error(error);}
+        };
+    const auto open=[&]()->std::string {
+        if(!SDL_InitSubSystem(SDL_INIT_AUDIO)) return SDL_GetError();
+        stream_=SDL_OpenAudioDeviceStream(SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK,&specification,callback,this);
+        if(stream_) return {};
+        const std::string error=SDL_GetError();SDL_QuitSubSystem(SDL_INIT_AUDIO);return error;
+    };
+    if(const auto error=open();!stream_) {
+        // Mixing completes the guest's stream packets, so a PC without an audio
+        // device needs SDL's dummy driver to keep the sample clock running.
+        std::fprintf(stderr,"Audio output is unavailable, continuing without sound: %s\n",error.c_str());
+        SDL_SetHintWithPriority(SDL_HINT_AUDIO_DRIVER,"dummy",SDL_HINT_OVERRIDE);
+        const auto dummy_error=open();
+        SDL_ResetHint(SDL_HINT_AUDIO_DRIVER); // Opening audio again tries the real drivers first.
+        if(!stream_) throw std::runtime_error(dummy_error);
+        silent_=true;
+    }
     if((gain!=1.f && !SDL_SetAudioStreamGain(stream_,gain)) || !SDL_ResumeAudioStreamDevice(stream_)) {
         const std::string error=SDL_GetError();SDL_DestroyAudioStream(stream_);stream_=nullptr;
         SDL_QuitSubSystem(SDL_INIT_AUDIO);throw std::runtime_error(error);

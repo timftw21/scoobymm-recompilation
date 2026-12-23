@@ -80,7 +80,7 @@ public:
     float output_peak() const {return output_peak_.load(std::memory_order_relaxed);}
     std::string failure();
     std::optional<AdpcmBlockError> first_invalid_adpcm_block();
-    bool output_ready() const {return stream_!=nullptr;}
+    bool output_ready() const {return stream_ && !silent_;}
     void output_gain(float);
     void recording(bool enabled) {recording_.store(enabled,std::memory_order_relaxed);}
     AudioStats stats() const {return {batches_.load(),mix_ns_.load(),overruns_.load()};}
@@ -137,11 +137,14 @@ private:
     std::array<float,64> effect_output_{};
     unsigned effect_offset_{};
     std::array<Voice,256> voices_{};
-    std::array<std::uint32_t,32> bin_headroom_{};
+    // DirectSound starts with one bit of headroom on bins 0-30 and none on bin 31
+    // (settings at 0x000CF791, written to the hardware at 0x000D1E29).
+    std::array<std::uint32_t,32> bin_headroom_=[]{std::array<std::uint32_t,32> shifts;shifts.fill(1);shifts[31]=0;return shifts;}();
     std::atomic<std::uint64_t> frames_processed_{0};
     std::atomic<float> output_peak_{};
     std::atomic<bool> recording_{false};
     std::atomic<std::uint64_t> batches_{0},mix_ns_{0},overruns_{0};
+    bool silent_=false; // The stream plays into SDL's dummy driver.
     bool failed_=false;
     std::array<char,256> failure_{};
     std::optional<AdpcmBlockError> first_invalid_adpcm_block_;

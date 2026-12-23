@@ -33,9 +33,10 @@ namespace {
 void checked(HRESULT result, std::string_view operation) {
     if (FAILED(result)) throw std::runtime_error(std::format("{} failed: 0x{:08X}", operation, static_cast<unsigned>(result)));
 }
-void extent(std::uint32_t width, std::uint32_t height) {
-    if (!width || !height || width > 4096 || height > 4096)
-        throw std::runtime_error("Image dimensions must be 1..4096");
+// Guest images fit 4096 pixels. Windows and their captures can use the whole D3D11 range.
+void extent(std::uint32_t width, std::uint32_t height, std::uint32_t limit = 4096) {
+    if (!width || !height || width > limit || height > limit)
+        throw std::runtime_error(std::format("Image dimensions must be 1..{}", limit));
 }
 Float4 color(std::uint32_t argb) {
     return {float((argb >> 16) & 255) / 255, float((argb >> 8) & 255) / 255,
@@ -242,8 +243,10 @@ AttributeFormat attribute_format(std::uint32_t format) {
 }
 
 void save_png(const Image& image, const std::filesystem::path& path) {
-    extent(image.width, image.height);
+    extent(image.width, image.height, D3D11_REQ_TEXTURE2D_U_OR_V_DIMENSION);
     if (image.rgba.size() != std::size_t(image.width) * image.height * 4) throw std::runtime_error("Invalid RGBA image size");
+    // Pixels that do not compress still encode to little more than their own size.
+    const auto limit = image.rgba.size() + image.rgba.size() / 8 + 65536;
 #ifndef _WIN32
     // SDL's PNG writer, through memory, so the new-file check of write_text still applies.
     struct Surface {
@@ -258,7 +261,7 @@ void save_png(const Image& image, const std::filesystem::path& path) {
     if (!surface.value || !stream.value || !SDL_SavePNG_IO(surface.value, stream.value, false)) throw std::runtime_error(std::format("PNG encoding failed: {}", SDL_GetError()));
     const auto* bytes = static_cast<const char*>(SDL_GetPointerProperty(SDL_GetIOProperties(stream.value), SDL_PROP_IOSTREAM_DYNAMIC_MEMORY_POINTER, nullptr));
     const auto size = SDL_GetIOSize(stream.value);
-    if (!bytes || size <= 0 || size > 128 * 1024 * 1024) throw std::runtime_error("Encoded PNG exceeds limit");
+    if (!bytes || size <= 0 || static_cast<std::uint64_t>(size) > limit) throw std::runtime_error("Encoded PNG exceeds limit");
     write_text(path, {bytes, static_cast<std::size_t>(size)});
     return;
 #else
@@ -291,7 +294,7 @@ void save_png(const Image& image, const std::filesystem::path& path) {
     checked(encoder->Commit(), "PNG commit");
     STATSTG info{};
     checked(stream->Stat(&info, STATFLAG_NONAME), "PNG stream size");
-    if (info.cbSize.QuadPart > 128 * 1024 * 1024) throw std::runtime_error("Encoded PNG exceeds limit");
+    if (info.cbSize.QuadPart > limit) throw std::runtime_error("Encoded PNG exceeds limit");
     HGLOBAL handle;
     checked(GetHGlobalFromStream(stream.Get(), &handle), "PNG stream memory");
     const auto bytes = static_cast<const char*>(GlobalLock(handle));
@@ -1142,7 +1145,7 @@ bool Renderer::display(const VideoOverlay* video, float shape) {
     const auto width=static_cast<std::uint32_t>(pixel_width),height=static_cast<std::uint32_t>(pixel_height);
 #endif
     if(!width || !height) return false;
-    extent(width,height);
+    extent(width,height,D3D11_REQ_TEXTURE2D_U_OR_V_DIMENSION);
     r.apply_enhancements();
     const auto& main = r.targets.at(0);
     r.unbind_textures();r.context->OMSetRenderTargets(0,nullptr,nullptr);
@@ -1362,7 +1365,16 @@ void Renderer::Impl::prune_hud_disk(std::uintmax_t target) {
     std::error_code error;
     hud_disk_bytes=0;
     for(std::filesystem::directory_iterator it(hud_disk,error),end;it!=end;it.increment(error)) {
-        if(!std::filesystem::is_regular_file(it->symlink_status(error)) || !hud_cache_file(it->path())) continue;
+        if(!std::filesystem::is_regular_file(it->symlink_status(error))) continue;
+        if(it->path().extension()==".tmp" && hud_cache_file(it->path().stem())) {
+            // An interrupted save would block its artwork forever. Another
+            // running copy finishes and renames its file within moments.
+            const auto time=it->last_write_time(error);
+            if(!error && std::filesystem::file_time_type::clock::now()-time>std::chrono::minutes(1))
+                std::filesystem::remove(it->path(),error);
+            continue;
+        }
+        if(!hud_cache_file(it->path())) continue;
         const auto size=it->file_size(error);
         if(error) continue;
         const auto time=it->last_write_time(error);
@@ -2110,6 +2122,10 @@ void Renderer::end() {
     }
     r.recording = false; r.ended = true;
 }
+// The display ignores alpha, which blended draws leave behind.
+static void make_opaque(Image& image) {
+    for (std::size_t i = 3; i < image.rgba.size(); i += 4) image.rgba[i] = std::byte{255};
+}
 Image Renderer::readback(bool main_target) {
     auto& r = *impl_;
     if (!r.ended || r.recording) throw std::runtime_error("End a frame before reading back");
@@ -2143,6 +2159,7 @@ Image Renderer::readback(bool main_target) {
             pixels[x*4+2]=std::byte(((value&31)*255+15)/31);pixels[x*4+3]=std::byte{255};
         }
     }
+    if(main_target) make_opaque(image);
     r.context->Unmap(staging, 0);
     if (r.scale > 1) { auto view = r.rtv.Get(); r.context->OMSetRenderTargets(1, &view, r.dsv.Get()); }
     r.collect_timings();
@@ -2161,7 +2178,7 @@ Image Renderer::read_display() {
     Image image{description.Width,description.Height,std::vector<std::byte>(std::size_t(description.Width)*description.Height*4)};
     for(unsigned y=0;y<image.height;++y) std::memcpy(image.rgba.data()+std::size_t(y)*image.width*4,
         static_cast<const std::byte*>(mapped.pData)+std::size_t(y)*mapped.RowPitch,std::size_t(image.width)*4);
-    r.context->Unmap(staging.Get(),0);return image;
+    r.context->Unmap(staging.Get(),0);make_opaque(image);return image;
 }
 RenderStats Renderer::stats() const {
     auto stats = impl_->stats;

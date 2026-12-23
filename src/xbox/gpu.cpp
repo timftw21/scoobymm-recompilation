@@ -51,6 +51,10 @@ struct Gpu::Impl {
     bool title_backdrop = false;
     bool interface_draws = false; // Between HUD widget draw markers.
     bool sampled_art = false; // The current draw samples a texture other than a rendered surface.
+    // Copies of a narrowed display surface by color address: the scale and
+    // offset from a 4:3 screen position to its texel in the copied picture.
+    std::map<std::uint32_t,std::array<float,2>> narrowed_copies;
+    std::array<float,2> copy_texels{1,0}; // Those of the current draw's first texture.
     std::array<std::array<std::uint32_t,2048>,8> registers{};
     std::array<std::uint32_t,8> objects{};
     std::array<std::uint32_t,8> classes{};
@@ -69,6 +73,7 @@ struct Gpu::Impl {
         std::uint32_t layout=0,count=0,stream_count=0;
         std::vector<std::uint32_t> indices;
         std::vector<std::uint32_t> packed;
+        std::vector<std::array<float,2>> copy_coordinates;
     };
     std::vector<Draw> draws;
     unsigned draw_count=0;
@@ -222,6 +227,7 @@ struct Gpu::Impl {
         ++statistics.clears;
 
         if(!(flags&0xF0)) return;
+        narrowed_copies.erase(key[0]);
         auto& clear=*surface.color_clear;
         clear.reset();
         // A full clear of packed VRAM has the same color in either layout.
@@ -259,6 +265,7 @@ struct Gpu::Impl {
                     write_rows(surface,key[0],pitch,first,height-first);
                 }
                 if(linear) view.texture_scales[stage]={1.0f/width,1.0f/height,1,1};
+                if(const auto copy=narrowed_copies.find(key[0]);!stage && copy!=narrowed_copies.end()) copy_texels=copy->second;
                 // The native color surface retains alpha even when the guest samples it as RGBX.
                 alpha_one=texture_format==TextureFormat::xrgb8 || texture_format==TextureFormat::xrgb8_linear;
                 return surface.identifier;
@@ -319,7 +326,7 @@ struct Gpu::Impl {
     }
     RenderState state(ProgramView& view) {
         ++texture_draw;
-        sampled_art=false;
+        sampled_art=false;copy_texels={1,0};
         RenderState s;
         const auto horizontal=reg(0x200),vertical=reg(0x204);
         s.scissor_test=true;s.scissor={std::int32_t(horizontal&0xFFFF),std::int32_t(vertical&0xFFFF),
@@ -434,7 +441,10 @@ struct Gpu::Impl {
         auto& draw=draws[draw_count];draw.stream_count=0;draw.view=view;draw.packed.clear();
         draw.current=current;draw.constants=constants;draw.count=count;
         draw.state=render_state;
-        if (draw.state.color_mask) surface.color_clear->reset();
+        if (draw.state.color_mask) {
+            surface.color_clear->reset();
+            narrowed_copies.erase(color_address);
+        }
         std::uint32_t shader;
         if(mode==2) {
             if (!active_shader) active_shader = renderer.prepare_program(program);
@@ -486,6 +496,20 @@ struct Gpu::Impl {
             const auto address=std::uint64_t(bases[stream])+std::uint64_t(first)*strides[stream];
             if(address>UINT32_MAX || size>8*1024*1024) throw std::runtime_error("NV097 vertex stream exceeds its bound");
             draw.streams[stream]={Bytes(static_cast<const std::byte*>(read_dma(static_cast<std::uint32_t>(address),static_cast<std::size_t>(size))),static_cast<std::size_t>(size)),strides[stream]};
+        }
+        // The effect at 0x452C0 addresses its copy of the display with 4:3 screen
+        // positions (0x4555F). Follow the narrowed picture. A draw that spans the
+        // display shows the copy as it is.
+        if(auto& uv=layout[9];copy_texels[0]!=1 && !full_width && uv.format==0x22 && draw.stream_count<draw.streams.size()) {
+            const auto source=draw.streams[uv.stream];
+            draw.copy_coordinates.resize(count);
+            for(std::size_t n=0;n<count;++n) {
+                auto& texel=draw.copy_coordinates[n];
+                std::memcpy(&texel,source.bytes.data()+n*source.stride+uv.offset,sizeof(texel));
+                texel[0]=texel[0]*copy_texels[0]+copy_texels[1];
+            }
+            uv={draw.stream_count,0,uv.format};
+            draw.streams[draw.stream_count++]={std::as_bytes(std::span(draw.copy_coordinates)),sizeof(draw.copy_coordinates[0])};
         }
         draw.layout=renderer.prepare_layout(shader,layout);renderer.prepare(draw.state);
         draw.indices.clear();
@@ -569,6 +593,9 @@ struct Gpu::Impl {
             grow_color(to->first,to->second,std::max(dx+width,to->second.width),std::max(dy+height,to->second.height));
         renderer.copy_region(to->second.identifier,from->second.identifier,sx,sy,dx,dy,width,height);
         to->second.color_clear->reset();
+        if(widescreen_scale!=1 && std::ranges::contains(widescreen_buffers,source) && !std::ranges::contains(widescreen_buffers,destination))
+            narrowed_copies[destination]={widescreen_scale,from->second.width*(1-widescreen_scale)/2};
+        else narrowed_copies.erase(destination);
         ++statistics.blits;
     }
     void fence(std::uint32_t address,std::uint32_t value) {

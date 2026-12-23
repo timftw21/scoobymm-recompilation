@@ -43,7 +43,7 @@ std::string lower_float_block(const Function& function, std::uint32_t header, st
         const auto& a = op.operands[0];
         const auto& b = op.operands[1];
         if (address != next || op.missing_fallthrough || op.cross_function_fallthrough ||
-            op.relocated_displacement || op.relocated_immediate || op.frame_step_operand ||
+            op.relocated_displacement || op.relocated_immediate || op.frame_step_operand || op.frame_exit ||
             // Preserve stream, camera and HUD callbacks from the ordinary lowering.
             (!function.relocatable && (address == 0x29445 || address == 0x29473 || address == 0x464D3 ||
                 address == 0x48300 || address == 0x770CA || address == 0x4A733)) ||

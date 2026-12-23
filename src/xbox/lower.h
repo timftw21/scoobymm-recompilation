@@ -7,6 +7,11 @@
 
 namespace xbox_native {
 
+// How an operand authored per 30 Hz update follows the elapsed time: an amount
+// that is added, the bound of a squared amount, the factor of a value that is
+// kept, or the share of a remaining difference that is taken.
+enum class FrameOperand : std::uint8_t { step, square, keep, approach };
+
 struct Instruction {
     std::uint32_t address{};
     ZydisDecodedInstruction decoded{};
@@ -28,6 +33,8 @@ struct Instruction {
     bool cross_function_fallthrough{};
     bool relocated_displacement{}, relocated_immediate{}, call_next_instruction{};
     bool frame_step_operand{}; // A verified x87 input authored per 30 Hz update.
+    FrameOperand frame_operand{};
+    std::optional<std::uint32_t> frame_exit; // Continues here while no original 30 Hz update is due.
     bool saves_jump{}, resumes_jump{};
     std::optional<std::uint32_t> target() const;
 };

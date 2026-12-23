@@ -12,7 +12,7 @@ struct DiagnosticKeys;
 enum class Notice : int;
 class SettingsMenu {
 public:
-    SettingsMenu(SDL_Window*, Renderer&, PlayerSettings&, std::filesystem::path file);
+    SettingsMenu(SDL_Window*, Renderer&, PlayerSettings&, std::filesystem::path file, std::filesystem::path captures);
     ~SettingsMenu();
     void event(const SDL_Event&);
     // While a binding waits for input, takes the next key or controller
@@ -29,7 +29,7 @@ private:
     SDL_Window* window_;
     Renderer& renderer_;
     PlayerSettings& settings_;
-    std::filesystem::path file_;
+    std::filesystem::path file_, captures_;
     int page_{};
     int custom_rate_;
     bool shown_{};

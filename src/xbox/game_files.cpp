@@ -40,7 +40,9 @@ struct Partial {
         path += suffix;
         output.open(path, std::ios::binary | std::ios::noreplace);
         // Only a successful exclusive open gives us a file to clean up.
-        if (!output) throw std::runtime_error("Cannot create " + path_text(path));
+        if (std::error_code ignored; !output) throw std::runtime_error(std::filesystem::exists(path, ignored)
+            ? "A file from an unfinished import is in the way: " + path_text(path) + ". If no import is running, delete that file and try again."
+            : "Cannot create " + path_text(path));
         output.exceptions(std::ios::failbit | std::ios::badbit);
     }
     void publish(const std::filesystem::path& destination) {

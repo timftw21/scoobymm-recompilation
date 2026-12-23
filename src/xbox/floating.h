@@ -9,7 +9,8 @@ namespace xbox_native {
 struct FloatingState {
     std::array<std::byte,108> image = [] {
         std::array<std::byte,108> value{};
-        value[0]=std::byte{0x7F}; value[1]=std::byte{3};
+        // The Xbox kernel starts every thread with control word 0x027F (53-bit precision).
+        value[0]=std::byte{0x7F}; value[1]=std::byte{2};
         value[8]=value[9]=std::byte{0xFF};
         return value;
     }();

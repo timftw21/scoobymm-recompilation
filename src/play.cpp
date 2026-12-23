@@ -64,7 +64,7 @@ void report_failure(std::string_view text, bool console, bool hidden) {
     std::cerr << text << '\n';
     if (console || hidden) return;
 #ifdef _WIN32
-    const auto wide = path_from(text).wstring();
+    const auto wide = path_from(xbox_native::utf8_text(text)).wstring();
     MessageBoxW(nullptr, wide.c_str(), L"Scooby-Doo! Mystery Mayhem", MB_OK | MB_ICONERROR);
 #else
     SDL_ShowSimpleMessageBox(SDL_MESSAGEBOX_ERROR, "Scooby-Doo! Mystery Mayhem", std::string(text).c_str(), nullptr);
@@ -108,7 +108,8 @@ struct Media {
 // missing: the disc settings name, then game.iso, then any .iso or .xiso there.
 // A disc that is not the supported release is skipped. Success writes
 // default.xbe and the media lines of settings.cfg, as --import-disc does.
-bool discover_media(xbox_native::PlayOptions& options, const Media& media) {
+// failure receives the last reason a supported disc could not be imported.
+bool discover_media(xbox_native::PlayOptions& options, const Media& media, std::string& failure) {
     std::vector<std::filesystem::path> candidates;
     std::error_code error;
     if (std::filesystem::is_regular_file(options.disc, error)) candidates.push_back(options.disc);
@@ -125,13 +126,15 @@ bool discover_media(xbox_native::PlayOptions& options, const Media& media) {
         candidates.insert(candidates.end(), found.begin(), found.end());
     }
     for (const auto& candidate : candidates) {
+        try { xbox_native::verified_executable(*xbox_native::open_disc(candidate)); }
+        catch (const std::exception&) { continue; }
         xbox_native::GameFilesRequest request;
         request.iso = candidate;
         request.local = media.local;
         request.settings = request.previous_settings = options.storage / "settings.cfg";
         request.xbe_setting = media.local / "default.xbe";
         try { xbox_native::install_game_files(request); }
-        catch (const std::exception&) { continue; }
+        catch (const std::exception& error) { failure = error.what(); continue; }
         options.xbe = request.xbe_setting;
         options.disc = std::filesystem::absolute(candidate).lexically_normal();
         return true;
@@ -382,7 +385,14 @@ int run(const std::vector<std::string>& args) {
             std::error_code error;
             return std::filesystem::is_regular_file(options.xbe, error) && std::filesystem::is_regular_file(options.disc, error);
         };
-        if (next == 1 && !present() && discover_media(options, media)) std::cout << "Using the game files in " << xbox_native::path_text(media.local) << '\n';
+        if (std::string failure; next == 1 && !present()) {
+            if (discover_media(options, media, failure)) std::cout << "Using the game files in " << xbox_native::path_text(media.local) << '\n';
+            else if (!failure.empty()) {
+                if (options.hidden) throw std::runtime_error(failure);
+                options.settings_error += (options.settings_error.empty() ? "" : "\n") + failure;
+                options.launcher = true;
+            }
+        }
         // With verified game files, a Steam Deck starts playing: Game Mode has no pointer to press Play with.
         if (argc == 1 && options.launcher && options.settings_error.empty() && xbox_native::host::steam_deck()) {
             try { options.validate_media(); options.launcher = false; } catch (const std::exception&) {}

@@ -65,7 +65,7 @@ PlayWindow::PlayWindow(PlayOptions& options) : options_(options), hidden_(option
         renderer_->attach_window(native_handle());
         renderer_->enhance(options.enhancements);
         renderer_->hud_cache(options.storage / "hud-cache");
-        menu_ = std::make_unique<SettingsMenu>(window_,*renderer_,options_,options.storage / "settings.cfg");
+        menu_ = std::make_unique<SettingsMenu>(window_,*renderer_,options_,options.storage / "settings.cfg",options.diagnostics.root);
         menu_->visible = options.launcher;
         menu_->message = options.settings_error;
         // Take keyboard focus, including after Restart game relaunches the game.
@@ -232,7 +232,8 @@ bool PlayWindow::poll() {
         }
         // A binding waiting for input takes the next key or controller input.
         if (menu_->visible && menu_->capture(event)) continue;
-        if (menu_->visible || options_.show_fps) menu_->event(event);
+        // A mouse button released after settings close must not stay held in the menu.
+        if (menu_->visible || options_.show_fps || event.type == SDL_EVENT_MOUSE_BUTTON_UP) menu_->event(event);
         if (event.type == SDL_EVENT_MOUSE_MOTION || event.type == SDL_EVENT_MOUSE_BUTTON_DOWN ||
             event.type == SDL_EVENT_MOUSE_BUTTON_UP || event.type == SDL_EVENT_MOUSE_WHEEL) mouse_moved_ = now;
         if (event.type == SDL_EVENT_WINDOW_FOCUS_GAINED) focused_ = true;
