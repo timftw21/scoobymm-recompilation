@@ -11,7 +11,7 @@ param(
     [switch]$Fxaa,
     [ValidateSet(1,2,4,8,16)][int]$Anisotropy = 1,
     [switch]$UpscaledHud,
-    [ValidateSet('4:3','16:9','21:9')][string]$Aspect = '16:9'
+    [ValidateSet('4:3','16:9','16:10','21:9')][string]$Aspect = '16:9'
 )
 $ErrorActionPreference = 'Stop'
 $root = (Resolve-Path "$PSScriptRoot/..").Path

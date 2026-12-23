@@ -44,7 +44,7 @@ PlayWindow::PlayWindow(PlayOptions& options) : options_(options), hidden_(option
         ;
     const auto flags = api_flags | (hidden_ ? SDL_WINDOW_HIDDEN : 0) |
         (options.fullscreen && !hidden_ ? SDL_WINDOW_FULLSCREEN : 0);
-    // 640, 854 or 1138 pixels wide.
+    // Round up the window width for the selected shape at native height.
     const auto& shape = aspect_shape(options.aspect);
     window_ = SDL_CreateWindow(game_title, (480 * shape.width + shape.height - 1) / shape.height, 480, flags);
     if (!window_) {

@@ -51,7 +51,7 @@ Changes in earlier releases are in the [release notes](https://github.com/timftw
 - Creating and reopening game saves.
 - Saved display, refresh-rate, audio, and game-file settings.
 - Keyboard and controller remapping.
-- Original 4:3, widescreen 16:9 and ultrawide 21:9 options with edge-anchored HUD; 1×–6× internal resolution, MSAA up to 8×, FXAA, anisotropic filtering up to 16×, and AI-upscaled HUD and menu artwork.
+- Original 4:3, widescreen 16:9 and 16:10, and ultrawide 21:9 options with edge-anchored HUD; 1×–6× internal resolution, MSAA up to 8×, FXAA, anisotropic filtering up to 16×, and AI-upscaled HUD and menu artwork.
 - Refresh limits above the original 30 Hz, including custom rates and Unlimited, with the game clock following real time.
 - Frame captures and CPU/GPU performance reports.
 
@@ -89,7 +89,7 @@ The AppImage runs the game natively on DXVK Native over Vulkan; Wine and Proton 
 
 The data folder is `${XDG_DATA_HOME:-$HOME/.local/share}/scoobymm-recompilation`, or the folder `SCOOBYMM_DATA_DIR` names. It holds `settings.cfg`, saves, `storage.key`, `hud-cache`, logs, captures and the `local` folder with the game files. **Back it up, including `storage.key`.** The AppImage itself is never written to.
 
-**Steam Deck:** in Desktop Mode, import your disc as above (in Konsole), then in Steam choose **Add a Non-Steam Game**, browse to the AppImage and add it. Do not choose a compatibility tool, because the game is a native Linux program. In Game Mode it then starts straight into the game, without a mouse or file picker. On its first start on SteamOS (when no `settings.cfg` exists yet) the game saves settings for the 1280 × 800 panel: fullscreen, 16:9 (the closest shape to the panel's 16:10, with the smallest bars), and the display's own refresh rate with V-sync. Steam Input keeps the Guide button for itself, so press **Back** and **Start** together to open the settings window.
+**Steam Deck:** in Desktop Mode, import your disc as above (in Konsole), then in Steam choose **Add a Non-Steam Game**, browse to the AppImage and add it. Do not choose a compatibility tool, because the game is a native Linux program. In Game Mode it then starts straight into the game, without a mouse or file picker. On its first start on SteamOS (when no `settings.cfg` exists yet) the game fills the 1280 × 800 panel in 16:10 fullscreen and uses the display's own refresh rate with V-sync. Steam Input keeps the Guide button for itself, so press **Back** and **Start** together to open the settings window.
 
 ### Building from source
 
@@ -129,7 +129,7 @@ bash tools/Package.sh --skip-build
 
 Display, enhancement, and audio settings are in **Recomp Options** on the game's title and pause menus:
 
-- **Display:** Fullscreen, aspect ratio (4:3, 16:9 or 21:9), V-sync, and a frame-rate limit up to 480 Hz or unlimited. The wider shapes show more of the scene at the sides and keep the HUD at the screen edges. The pause menu stays 4:3. Episode movies use the widescreen space by trimming their encoded black bars. Full-frame movies keep their original composition. A soft, dark blur from the same shot fills any space at the sides, and a cubic filter sharpens enlarged movie frames. Before enlargement, the player softens compression seams and faint speckles. It also stabilizes stationary details that briefly shift by a pixel in the encoded movie. 21:9 is the 64:27 shape of 2560 × 1080 displays. On 3440 × 1440 it leaves 13-pixel bars at each side. At 21:9 the game scene is horizontally softer at the same internal resolution.
+- **Display:** Fullscreen, aspect ratio (4:3, 16:9, 16:10 or 21:9), V-sync, and a frame-rate limit up to 480 Hz or unlimited. The wider shapes show more of the scene at the sides and keep the HUD at the screen edges. The pause menu stays 4:3. Episode movies use the widescreen space by trimming their encoded black bars. Full-frame movies keep their original composition. A soft, dark blur from the same shot fills any space at the sides, and a cubic filter sharpens enlarged movie frames. Before enlargement, the player softens compression seams and faint speckles. It also stabilizes stationary details that briefly shift by a pixel in the encoded movie. 21:9 is the 64:27 shape of 2560 × 1080 displays. On 3440 × 1440 it leaves 13-pixel bars at each side. At 21:9 the game scene is horizontally softer at the same internal resolution.
 - **Enhancements:** 1×–6× internal resolution, supported MSAA levels, FXAA, and anisotropic filtering up to 16×. **Upscaled HUD** sharpens HUD, menu and title artwork with the Real-ESRGAN AI upscaler on your GPU at 2× internal resolution and above. New artwork is filtered as soon as it appears. The game blends in a light AI refinement while preserving the original transparency, and reuses finished artwork from the disk cache. **Skip intro movies** starts the next session at the title screen. The defaults reproduce the original Xbox game.
 - **Audio:** Master volume, mute, and mute when the window loses focus.
 

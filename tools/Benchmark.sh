@@ -3,7 +3,7 @@
 # the same scripted input, measured over FRAMES presented scanouts.
 #   bash tools/Benchmark.sh [--scene Menu|Library|Walk|Ghost|Movie] [--refresh-rate HZ] [--frames N]
 #        [--game PATH] [--xbe DEFAULT.xbe --disc DISC.xiso] [--output DIR] [--render-scale 1..6]
-#        [--msaa 1|2|4|8] [--fxaa] [--anisotropy 1|2|4|8|16] [--upscaled-hud] [--aspect 4:3|16:9|21:9]
+#        [--msaa 1|2|4|8] [--fxaa] [--anisotropy 1|2|4|8|16] [--upscaled-hud] [--aspect 4:3|16:9|16:10|21:9]
 # Without --xbe and --disc the game uses its default paths (data/local beside the repository).
 set -euo pipefail
 root=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd -P)
@@ -29,7 +29,7 @@ done
 [[ $scene =~ ^(Menu|Library|Walk|Ghost|Movie)$ ]] || { echo 'Scene must be Menu, Library, Walk, Ghost or Movie.' >&2; exit 2; }
 [[ $refresh =~ ^[0-9]+$ ]] && (( refresh <= 1000 )) || { echo 'Refresh rate must be 0..1000.' >&2; exit 2; }
 [[ $frames =~ ^[0-9]+$ ]] && (( frames >= 30 && frames <= 3000 )) || { echo 'Frames must be 30..3000.' >&2; exit 2; }
-[[ $scale =~ ^[1-6]$ && $msaa =~ ^(1|2|4|8)$ && $anisotropy =~ ^(1|2|4|8|16)$ && $aspect =~ ^(4:3|16:9|21:9)$ ]] ||
+[[ $scale =~ ^[1-6]$ && $msaa =~ ^(1|2|4|8)$ && $anisotropy =~ ^(1|2|4|8|16)$ && $aspect =~ ^(4:3|16:9|16:10|21:9)$ ]] ||
     { echo 'Invalid render option.' >&2; exit 2; }
 [[ -n $game ]] || game="${SCOOBYMM_BUILD_DIRECTORY:-$root/build/linux}/scoobymm"
 [[ -x $game ]] || { echo "Build the game first (bash Build.sh): $game is missing." >&2; exit 1; }

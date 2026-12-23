@@ -231,7 +231,7 @@ void usage() {
                  "  --play               Start playing without opening settings first\n"
                  "  --refresh-rate HZ    Rendering cap, or 0 for unlimited\n"
                  "  --refresh-at-scanout N HZ   Change the cap at a repeatable benchmark boundary\n"
-                 "  --aspect 4:3|16:9|21:9   Display shape. Wider shapes extend the scene at its sides\n"
+                 "  --aspect 4:3|16:9|16:10|21:9   Display shape. Wider shapes extend the scene at its sides\n"
                  "  --widescreen         Same as --aspect 16:9\n"
                  "  --shader-cache DIR   Accepted for compatibility. Player shaders are embedded.\n"
                  "  --storage DIR        Playtest save directory (default data/user)\n"
@@ -330,7 +330,7 @@ int run(const std::vector<std::string>& args) {
                 using xbox_native::aspect_shapes;
                 const auto name = argument();
                 const auto found = std::ranges::find(aspect_shapes, std::string_view(name), &xbox_native::AspectShape::name);
-                if (found == aspect_shapes.end()) throw std::runtime_error("Choose an aspect ratio of 4:3, 16:9 or 21:9");
+                if (found == aspect_shapes.end()) throw std::runtime_error("Choose an aspect ratio of 4:3, 16:9, 16:10 or 21:9");
                 aspect = xbox_native::AspectRatio(found - aspect_shapes.begin());
             }
             else if (option == "--settings") options.launcher = true;

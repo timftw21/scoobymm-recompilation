@@ -422,9 +422,13 @@ void GuestGraphics::limit_screen_copy() {
         return std::bit_cast<Word>(320.f + (640.f * 0.98f - 320.f) * aspect_widening(aspect));
     };
     const auto current = memory_.load<Word>(limit), wanted = widened(presentation_aspect_);
-    if (current != wanted && (current == widened(AspectRatio::standard) || current == widened(AspectRatio::wide) ||
-                              current == widened(AspectRatio::ultrawide)))
-        memory_.store(limit, wanted);
+    if (current == wanted) return;
+    for (std::size_t i = 0; i < aspect_shapes.size(); ++i) {
+        if (current == widened(AspectRatio(i))) {
+            memory_.store(limit, wanted);
+            return;
+        }
+    }
 }
 
 void GuestGraphics::submit() {
