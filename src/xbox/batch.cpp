@@ -900,6 +900,65 @@ std::map<Field,std::set<Word>> saved_interfaces(const std::map<Word,CallSources>
     return result;
 }
 
+// Compile identical routines once across disc objects. Resolve direct callees
+// first so their native identities are part of the source being compared.
+// A recursive edge sees a fresh name, keeping that cycle local to the object.
+struct ModuleSources {
+    std::map<std::string, std::string> by_digest;
+    std::size_t next_symbol{}, shard{};
+    std::string pending;
+
+    std::map<Word, std::string> lower_object(const LogicRecord& object, const std::map<Word, Function>& functions,
+            const std::map<Word, std::set<Word>>& edges, std::map<std::string, NativeHelper>& assembly) {
+        std::map<Word, std::string> names;
+        std::string definitions;
+        const auto visit = [&](auto& self, Word address) -> void {
+            auto& name = names[address];
+            if (!name.empty()) return;
+            name = std::format("logic_{}", next_symbol++);
+            for (auto target : edges.at(address))
+                if (functions.contains(target)) self(self, target);
+            const auto lowered = lower(functions.at(address), names);
+            if (!lowered.issues.empty()) {
+                const auto& issue = lowered.issues.front();
+                throw std::runtime_error(object.path + " (" + object.name + "): Cannot lower Xbox logic at " +
+                                         hex32(issue.address) + " [" + issue.bytes + "]: " + issue.reason);
+            }
+            const auto key = sha256(std::as_bytes(std::span(lowered.source)));
+            const auto [existing, added] = by_digest.emplace(key, name);
+            if (!added) {
+                name = existing->second;
+                return;
+            }
+            for (const auto& [helper, definition] : lowered.native_helpers)
+                assembly.emplace(helper, definition);
+            definitions += "namespace " + name + " {\n" + lowered.source + "}\n";
+        };
+        for (const auto& [address, fn] : functions) visit(visit, address);
+        for (const auto& [address, name] : names)
+            pending += "namespace " + name + " { void run(Cpu&, Memory&); }\n";
+        pending += definitions;
+        return names;
+    }
+
+    // Batch small objects without accumulating the entire game's source.
+    void finish_object(const Path& staging, std::string_view tables, bool emit) {
+        if (!emit) {
+            pending.clear();
+            return;
+        }
+        pending += tables;
+        if (pending.size() >= 2 * 1024 * 1024) flush(staging);
+    }
+
+    void flush(const Path& staging) {
+        if (pending.empty()) return;
+        write_text(staging / std::format("game.logic.{:03}.cpp", shard++),
+                   "#include \"xbox/compiled_ram.h\"\nnamespace xbox_native {\n" + pending + "}\n");
+        pending.clear();
+    }
+};
+
 GeneratedModules generate_modules(const Path& disc, const Xbe& image, const Decoder& decoder, const Path& staging,
                                   std::map<std::string, NativeHelper>& assembly, CallEvidence& evidence, bool emit) {
     std::optional<Disc> media;
@@ -917,6 +976,7 @@ GeneratedModules generate_modules(const Path& disc, const Xbe& image, const Deco
             }
         }
     }
+    ModuleSources code;
     std::ostringstream declarations, index, destructors, summary, abi_tables, abi_index, symbol_tables, symbol_index;
     std::size_t symbol_modules = 0;
     const auto interface_slots=evidence.interface_tables(abi_tables);
@@ -1025,11 +1085,9 @@ GeneratedModules generate_modules(const Path& disc, const Xbe& image, const Deco
                 "E838677D9941160EEA5C84BE3F3CB40D8F7060B934B5FCF688F9234CD6B5C4ED";
         struct Unresolved { Word fn, pc; std::string bytes; PointerValue value; const CallSource* flow; };
         std::vector<Unresolved> remaining;
-        std::ostringstream output;
-        output << "#include \"xbox/cpu.h\"\nnamespace xbox_native {\nnamespace " << ns << " {\n";
-        for (auto address : module.functions) output << std::format("void guest_{:08X}(Cpu&, Memory&);\n", address);
+        std::map<Word, Function> functions;
         for (auto address : module.functions) {
-            const auto lowered = [&] {
+            functions.emplace(address, [&] {
                 try {
                     auto fn = module_function(address, module, decoder);
                     for (const auto site:module.frame_step_operands)
@@ -1117,19 +1175,13 @@ GeneratedModules generate_modules(const Path& disc, const Xbe& image, const Deco
                         const auto* source=origin==origins.end() ? nullptr : origin->second;
                         remaining.push_back({address,pc,hex_bytes(Bytes(ins.bytes).first(ins.decoded.length)),source ? source->target : PointerValue{},source});
                     }
-                    return lower(fn);
+                    return fn;
                 } catch (const std::runtime_error& error) {
                     throw std::runtime_error(entry.path + " (" + entry.name + " at " + hex32(address) + "): " + error.what());
                 }
-            }();
-            if (!lowered.issues.empty()) {
-                const auto& issue = lowered.issues.front();
-                throw std::runtime_error("Cannot lower Xbox logic module " + std::string(entry.name) + " at " +
-                                         hex32(issue.address) + " [" + issue.bytes + "]: " + issue.reason);
-            }
-            if (emit) output << lowered.source;
-            for (const auto& [helper, definition] : lowered.native_helpers) assembly.emplace(helper, definition);
+            }());
         }
+        const auto routines = code.lower_object(entry, functions, flow_edges, assembly);
         // Only the loader supplies the canonical interface. A function also called
         // internally or through a relocated pointer can have a different first argument.
         for (auto [at,value]:module.relocations) if (module.functions.contains(value)) other_entries.insert(value);
@@ -1649,9 +1701,10 @@ GeneratedModules generate_modules(const Path& disc, const Xbe& image, const Deco
             abi_index<<std::format("    {{&{}_{}, {}, {}, {}}},\n",ns,module.exports.front().second,checks,arguments,messages);
             ++abi_modules;
         }
-        output << "constexpr CompiledFunction functions[] = {\n";
+        std::ostringstream output;
+        output << "namespace " << ns << " {\nconstexpr CompiledFunction functions[] = {\n";
         for (auto address : module.functions) {
-            output << std::format("    {{{}U, \"{}\", guest_{:08X}}},\n", hex32(address), image.sha256, address);
+            output << std::format("    {{{}U, \"{}\", {}::run}},\n", hex32(address), image.sha256, routines.at(address));
         }
         output << "};\nconstexpr std::array<ModuleRelocation," << module.relocations.size() << "> relocations{{\n";
         for (const auto [offset, value] : module.relocations)
@@ -1684,8 +1737,7 @@ GeneratedModules generate_modules(const Path& disc, const Xbe& image, const Deco
                     << "Destructor\t" << hex32(*module.destructor) << '\n';
             ++registry_size;
         }
-        output << "}\n";
-        if (emit) write_text(staging / ("game.logic." + entry.hash + ".cpp"), output.str());
+        code.finish_object(staging, output.view(), emit);
         if (count) summary << ',';
         summary << "{\"name\":" << json(entry.name) << ",\"disc_path\":" << json(entry.path)
                 << ",\"object_offset\":" << entry.object << ",\"object_sha256\":" << json(entry.hash)
@@ -1693,6 +1745,7 @@ GeneratedModules generate_modules(const Path& disc, const Xbe& image, const Deco
                 << ",\"entry_offset\":" << json(hex32(module.exports.front().first)) << '}';
         ++count;
     }
+    code.flush(staging);
     if (media) for (const auto site:handler_sites)
         if (!registered_sites.contains(site))
             throw std::runtime_error("No disc callback registration for "+hex32(site));

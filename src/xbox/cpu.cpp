@@ -103,6 +103,10 @@ void write_port(Cpu& cpu,std::uint16_t port,unsigned width,std::uint32_t value) 
     HostFloatingScope host(cpu.floating);
     cpu.kernel->write_port(cpu.kernel->context,port,width,value);
 }
+[[noreturn]] void unexpected_return(std::uint32_t site) {
+    throw std::runtime_error(std::format("Unexpected return from call at 0x{:08X}", site));
+}
+
 void invoke_native(Cpu& cpu, Memory& memory, std::uint32_t address) {
     const auto caller = cpu.eip;
     if (caller == logic_update_call || caller == logic_indexed_call) {

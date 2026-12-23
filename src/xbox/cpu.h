@@ -97,6 +97,7 @@ inline void checkpoint(Cpu& cpu, std::uint32_t address) {
     }
 }
 void invoke_native(Cpu& cpu, Memory& memory, std::uint32_t address);
+[[noreturn]] void unexpected_return(std::uint32_t site);
 bool invoke_platform(Cpu& cpu, Memory& memory, std::uint32_t address);
 std::uint32_t read_port(Cpu&,std::uint16_t,unsigned);
 void write_port(Cpu&,std::uint16_t,unsigned,std::uint32_t);

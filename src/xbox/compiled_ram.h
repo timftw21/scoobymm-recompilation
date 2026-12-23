@@ -5,7 +5,7 @@
 
 namespace xbox_native {
 
-// Compiled XBE code runs on the scheduler's thread, including when it
+// Compiled guest code runs on the scheduler's thread, including when it
 // switches guest fibers. Keep one translation per writable 4 KiB page.
 // Read-only pages, MMIO, unmapped and split accesses go through Memory.
 class CompiledRam {
@@ -78,6 +78,19 @@ public:
         const void* read_access(std::uint32_t address,unsigned size) const {
             if (const auto bias = lookup(address,size)) [[likely]] return reinterpret_cast<const void*>(bias + address);
             return readable(address,size);
+        }
+    };
+
+    // Share scalar page checks across the many disc routines. Keep the same
+    // checks inline in the executable's engine loops.
+    class ModuleAccess : public Access {
+    public:
+        using Access::Access;
+        template<class T> [[gnu::noinline]] T load(std::uint32_t address) const {
+            return Access::load<T>(address);
+        }
+        template<class T> [[gnu::noinline]] void store(std::uint32_t address, T value) const {
+            Access::store(address, value);
         }
     };
 };

@@ -158,12 +158,12 @@ std::string lower_float_block(const Function& function, std::uint32_t header, st
     const auto opcode = ((fp.opcode & 7U)<<8) | (fp.raw.modrm.mod<<6) | (fp.raw.modrm.reg<<3) | fp.raw.modrm.rm;
     const auto& data = accesses.at(last_fp_memory->address);
     out << std::format("        cpu.floating.instruction={}0x{:08X}U; cpu.floating.opcode={};\n",
-                       function.relocatable ? "code_base + " : "",last_fp->address,opcode)
+                       function.relocatable ? "code_base + " : "",function.offset(last_fp->address),opcode)
         << std::format("        cpu.floating.data={}_address+{}U; cpu.floating.data_selector=cpu.{}_selector;\n",
                        window_name(data.base),data.offset-windows.at(data.base).first,data.segment == ZYDIS_REGISTER_SS ? "ss" : "ds")
         << "        cpu.floating.code_selector=cpu.cs_selector;\n";
-    if (closed) out << std::format("        if (!(flags & zero)) goto i_{:08X};\n",header);
-    out << std::format("        goto i_{:08X};\n",next)
+    if (closed) out << std::format("        if (!(flags & zero)) goto i_{:08X};\n",function.offset(header));
+    out << std::format("        goto i_{:08X};\n",function.offset(next))
         << "    }\n    }\n    }\n#endif\n";
     return out.str();
 }

@@ -1,6 +1,7 @@
 #include "lower.h"
 #include <algorithm>
 #include <format>
+#include <iterator>
 #include <set>
 #include <sstream>
 #include <stdexcept>
@@ -31,7 +32,6 @@ ZydisDecodedOperand register_operand(ZydisRegister value) {
     return operand;
 }
 std::string constant(std::uint32_t value) { return std::format("0x{:08X}U", value); }
-std::string label(std::uint32_t address) { return std::format("i_{:08X}", address); }
 // Reject a destination outside an evidence-bound set at the originating instruction.
 std::string allowed_check(const Instruction& instruction, std::string_view at) {
     if (instruction.reject_transfer)
@@ -55,6 +55,8 @@ std::string type(unsigned bits) {
 
 class Emitter {
 public:
+    Emitter(const Function& fn, const std::map<std::uint32_t, std::string>& symbols)
+        : function(&fn), module_symbols(symbols), relocatable(fn.relocatable) {}
     std::set<unsigned> used, dirty;
     bool uses_flags = false, writes_flags = false;
     bool calls = false;
@@ -64,14 +66,14 @@ public:
     bool divide_faults = false;
     std::uint32_t float_block_end = 0;
     std::set<std::uint32_t> loop_headers;
-    const Function* function = nullptr;
+    const Function* function;
+    const std::map<std::uint32_t, std::string>& module_symbols;
     std::set<std::uint32_t> jump_continuations;
     std::map<std::string,NativeHelper> native_helpers;
     std::map<std::string,std::string> native_declarations;
     std::ostringstream body;
-    bool relocatable = false;
+    bool relocatable;
     const Instruction* active = nullptr;
-    const char* ram() const { return relocatable ? "memory" : "ram"; }
 
     bool billboard_batch() const {
         return !relocatable && (function->entry == 0x2C500 || function->entry == 0x37F40);
@@ -83,11 +85,17 @@ public:
         return billboard_batch() && std::ranges::contains(left_edge ? left : right, address - function->entry);
     }
 
-    std::string pc(std::uint32_t offset) const {
-        return relocatable ? "(code_base + " + constant(offset) + ")" : constant(offset);
+    std::string callee(std::uint32_t target) const {
+        return relocatable ? module_symbols.at(target) + "::run" : std::format("guest_{:08X}", target);
+    }
+    std::string label(std::uint32_t address) const {
+        return std::format("i_{:08X}", function->offset(address));
+    }
+    std::string pc(std::uint32_t address) const {
+        return relocatable ? "(code_base + " + constant(function->offset(address)) + ")" : constant(address);
     }
     std::string relocated_word(unsigned byte_offset) const {
-        return "memory.load<std::uint32_t>(" + pc(active->address + byte_offset) + ")";
+        return "ram.load<std::uint32_t>(" + pc(active->address + byte_offset) + ")";
     }
 
     std::string read_reg(ZydisRegister value) {
@@ -118,13 +126,13 @@ public:
             if (active->relocated_immediate) return relocated_word(active->decoded.raw.imm[0].offset);
             return constant(operand.imm.is_signed ? static_cast<std::uint32_t>(operand.imm.value.s)
                                                   : static_cast<std::uint32_t>(operand.imm.value.u));
-        case ZYDIS_OPERAND_TYPE_MEMORY: return std::string(ram()) + ".load<" + type(operand.size) + ">(" + address(operand) + ')';
+        case ZYDIS_OPERAND_TYPE_MEMORY: return "ram.load<" + type(operand.size) + ">(" + address(operand) + ')';
         default: throw std::runtime_error("Unsupported operand type");
         }
     }
     void write(const ZydisDecodedOperand& operand, const std::string& value) {
         if (operand.type == ZYDIS_OPERAND_TYPE_MEMORY) {
-            body << "    " << ram() << ".store<" << type(operand.size) << ">(" << address(operand)
+            body << "    ram.store<" << type(operand.size) << ">(" << address(operand)
                  << ", static_cast<" << type(operand.size) << ">(" << value << "));\n";
         } else if (operand.type == ZYDIS_OPERAND_TYPE_REGISTER) {
             const auto part = reg(operand.reg.value);
@@ -318,7 +326,7 @@ public:
                          << "        if (left != keep) step=std::bit_cast<std::uint32_t>(1.f-std::bit_cast<float>(left));\n"
                          << "    }\n";
                 body << "    auto* fp_memory=&step;\n";
-            } else body << "    auto* fp_memory=" << ram() << "." << (memory->actions & ZYDIS_OPERAND_ACTION_MASK_WRITE ? "access" : "read_access") << "(fp_address," << memory->size/8 << ");\n";
+            } else body << "    auto* fp_memory=ram." << (memory->actions & ZYDIS_OPERAND_ACTION_MASK_WRITE ? "access" : "read_access") << "(fp_address," << memory->size/8 << ");\n";
         }
         if (!control) {
             body << "    cpu.floating.instruction=" << pc(instruction.address) << ";\n"
@@ -375,7 +383,7 @@ public:
             body << "throw xbox_native::NativeBoundary(cpu.eip, \"unmapped direct branch\");";
             return;
         }
-        body << std::format("guest_{:08X}(cpu,memory); return;", target);
+        body << callee(target) << "(cpu,memory); return;";
     }
 
     void conditional_branch(const Instruction& instruction) {
@@ -383,7 +391,7 @@ public:
         branch(instruction);
         body << " }\n";
     }
-    void instruction(const Instruction& instruction) {
+    void instruction(const Instruction& instruction, std::optional<std::uint32_t> following) {
         active = &instruction;
         const auto& ins = instruction.decoded;
         const auto& operands = instruction.operands;
@@ -718,11 +726,11 @@ public:
                 calls=true;
                 body << "    switch(" << read(operands[0]) << (relocatable ? " - code_base" : "") << ") {\n";
                 const std::set<std::uint32_t> targets(instruction.jump_targets.begin(),instruction.jump_targets.end());
-                for(const auto target : targets) body << "    case " << constant(target) << ": goto " << label(target) << ";\n";
+                for(const auto target : targets) body << "    case " << constant(function->offset(target)) << ": goto " << label(target) << ";\n";
                 const std::set<std::uint32_t> external(instruction.external_jump_targets.begin(), instruction.external_jump_targets.end());
                 for (const auto target : external) {
-                    body << "    case " << constant(target) << ": commit(); cpu.eip = " << pc(target) << "; "
-                         << std::format("guest_{:08X}(cpu,memory); return;\n", target);
+                    body << "    case " << constant(function->offset(target)) << ": commit(); cpu.eip = " << pc(target) << "; "
+                         << callee(target) << "(cpu,memory); return;\n";
                 }
                 body << "    default: commit(); cpu.eip=" << pc(instruction.address)
                     << "; throw std::runtime_error(\"Guest jump table target is outside its recovered set\");\n    }\n";
@@ -752,7 +760,7 @@ public:
                 value = "(cpu.clock && cpu.clock->frame_step ? cpu.clock->frame_step(cpu.clock->context, " + value + ") : " + value + ")";
             }
             body << "    const auto value = " << value << ";\n    esp -= " << width / 8
-                 << "U;\n    " << ram() << ".store<" << type(width) << ">(esp, static_cast<" << type(width) << ">(value));\n";
+                 << "U;\n    ram.store<" << type(width) << ">(esp, static_cast<" << type(width) << ">(value));\n";
             break;
         }
         case ZYDIS_MNEMONIC_PUSHF: case ZYDIS_MNEMONIC_PUSHFD: {
@@ -775,7 +783,7 @@ public:
             const auto width = ins.operand_width;
             if (width != 16 && width != 32) throw std::runtime_error("Unsupported pop width");
             used.insert(4); dirty.insert(4);
-            body << "    const auto value = " << ram() << ".load<" << type(width) << ">(esp);\n    esp += " << width / 8 << "U;\n";
+            body << "    const auto value = ram.load<" << type(width) << ">(esp);\n    esp += " << width / 8 << "U;\n";
             write(operands[0], "value"); break;
         }
         case ZYDIS_MNEMONIC_CALL: {
@@ -800,7 +808,7 @@ public:
                 body << "    if (target != " << pc(*instruction.checked_target) << ") throw xbox_native::NativeBoundary("
                      << pc(instruction.address) << ", \"indirect call differs from its verified target\");\n";
             used.insert(4); dirty.insert(4);
-            body << "    esp -= 4U;\n    " << ram() << ".store<std::uint32_t>(esp, " << pc(next)
+            body << "    esp -= 4U;\n    ram.store<std::uint32_t>(esp, " << pc(next)
                  << ");\n    commit();\n    cpu.eip = " << pc(instruction.target().value_or(instruction.address)) << ";\n    ";
             if (instruction.kernel_ordinal) body << "xbox_native::call_kernel<" << *instruction.kernel_ordinal << ">(cpu,memory);\n";
             else if (instruction.missing_target)
@@ -808,10 +816,10 @@ public:
             else if (!relocatable && instruction.address==0x1C8E3 && instruction.target()==0x2BCF0)
                 body << "if (!cpu.clock || !cpu.clock->frame_step || !xbox_native::invoke_platform(cpu,memory,0x0002BCF0U))\n"
                      << "        guest_0002BCF0(cpu, memory);\n";
-            else if (instruction.target()) body << "guest_" << std::format("{:08X}", *instruction.target()) << "(cpu, memory);\n";
+            else if (instruction.target()) body << callee(*instruction.target()) << "(cpu, memory);\n";
             else body << "xbox_native::invoke_native(cpu,memory,target);\n";
             body << "    if (cpu.eip != " << pc(next)
-                 << ") throw std::runtime_error(\"Unexpected return from call at " << hex32(instruction.address) << "\");\n"
+                 << ") xbox_native::unexpected_return(" << pc(instruction.address) << ");\n"
                  << "    restore();\n";
             if (instruction.saves_jump) {
                 jump_continuations.insert(next);
@@ -1003,7 +1011,7 @@ public:
             returns=true;
             if (ins.operand_width != 32) throw std::runtime_error("Unsupported return width");
             used.insert(4); dirty.insert(4);
-            body << "    const auto return_address = " << ram() << ".load<std::uint32_t>(esp);\n"
+            body << "    const auto return_address = ram.load<std::uint32_t>(esp);\n"
                  << "    esp += " << (4U + (ins.operand_count_visible ? static_cast<unsigned>(operands[0].imm.value.u) : 0U))
                  << "U;\n    cpu.eip = return_address;\n    goto done;\n";
             terminator = true; break;
@@ -1030,8 +1038,8 @@ public:
         } else if (!terminator && instruction.cross_function_fallthrough) {
             calls = true;
             body << "    commit(); cpu.eip = " << pc(next) << "; "
-                 << std::format("guest_{:08X}(cpu,memory); return;\n", next);
-        } else if (!terminator) {
+                 << callee(next) << "(cpu,memory); return;\n";
+        } else if (!terminator && following != next) {
             body << "    goto " << label(next) << ";\n";
         }
         body << "}\n";
@@ -1039,15 +1047,15 @@ public:
 };
 }
 
-LoweredFunction lower(const Function& function) {
+LoweredFunction lower(const Function& function, const std::map<std::uint32_t, std::string>& module_symbols) {
     LoweredFunction result;
-    Emitter emitter;
-    emitter.function = &function;
-    emitter.relocatable = function.relocatable;
+    Emitter emitter(function, module_symbols);
     emitter.loop_headers.insert(function.loop_headers.begin(), function.loop_headers.end());
     emitter.calls=!emitter.loop_headers.empty();
-    for (const auto& [pc, instruction] : function.instructions) {
-        try { emitter.instruction(instruction); }
+    for (auto it = function.instructions.begin(); it != function.instructions.end(); ++it) {
+        const auto& [pc, instruction] = *it;
+        const auto next = std::next(it);
+        try { emitter.instruction(instruction, next == function.instructions.end() ? std::nullopt : std::optional(next->first)); }
         catch (const std::exception& error) {
             result.issues.push_back({pc, hex_bytes(Bytes(instruction.bytes).first(instruction.decoded.length)),
                                      instruction.text, error.what()});
@@ -1056,17 +1064,19 @@ LoweredFunction lower(const Function& function) {
     if (!result.issues.empty()) return result;
     std::ostringstream out;
     for(const auto& [name,declaration] : emitter.native_declarations) out << declaration;
-    const auto symbol = std::format("guest_{:08X}", function.entry);
+    const auto symbol = function.relocatable ? "run" : std::format("guest_{:08X}", function.entry);
     const bool multiple_entries = !function.alternate_entries.empty();
     if (multiple_entries) {
         out << "static void " << symbol << "_body(Cpu& cpu, [[maybe_unused]] Memory& memory, std::uint32_t entry) {\n";
     } else {
         out << "void " << symbol << "(Cpu& cpu, [[maybe_unused]] Memory& memory) {\n";
     }
-    if (!function.relocatable) out << "    [[maybe_unused]] CompiledRam::Access ram(memory);\n";
     if (function.relocatable) {
-        out << "    const auto code_base = cpu.eip - " << (multiple_entries ? "entry" : constant(function.entry)) << ";\n";
-    }
+        out << "    [[maybe_unused]] CompiledRam::ModuleAccess ram(memory);\n"
+               "    const auto code_base = cpu.eip";
+        if (multiple_entries) out << " - (entry - " << constant(function.entry) << ")";
+        out << ";\n";
+    } else out << "    [[maybe_unused]] CompiledRam::Access ram(memory);\n";
     if (emitter.billboard_batch())
         out << "    extern float billboard_clip_padding(const Cpu&, const Memory&);\n"
                "    const float billboard_padding=billboard_clip_padding(cpu,memory);\n";
@@ -1074,7 +1084,7 @@ LoweredFunction lower(const Function& function) {
         out<<"    const auto guest_caller=memory.load<std::uint32_t>(cpu.registers[esp]);\n";
     if (emitter.floating) out << "    FloatingScope floating_scope(cpu.floating);\n";
     out << "    if(xbox_native::checkpoint_due(cpu)) xbox_native::checkpoint(cpu,"
-        << (multiple_entries ? (function.relocatable ? "code_base + entry" : "entry") : emitter.pc(function.entry)) << ");\n";
+        << (multiple_entries ? (function.relocatable ? "cpu.eip" : "entry") : emitter.pc(function.entry)) << ");\n";
     if (function.platform_binding) {
         if (multiple_entries) out << "    if (entry == " << constant(function.entry) << ") ";
         else out << "    ";
@@ -1108,22 +1118,22 @@ LoweredFunction lower(const Function& function) {
             out << "    std::uint32_t " << jump_stack(address) << " = 0;\n";
         out << "    std::uint32_t resume = 0;\n    for (;;) {\n    try {\n    switch (resume) {\n";
         for (const auto address : jump_continuations)
-            out << "    case " << constant(address) << ": goto " << label(address) << ";\n";
+            out << "    case " << constant(address) << ": goto " << emitter.label(address) << ";\n";
         out << "    }\n";
     }
     if (multiple_entries) {
         out << "    switch (entry) {\n";
         for (const auto entry : function.alternate_entries) {
-            out << "    case " << constant(entry) << ": goto " << label(entry) << ";\n";
+            out << "    case " << constant(entry) << ": goto " << emitter.label(entry) << ";\n";
         }
-        out << "    default: goto " << label(function.entry) << ";\n    }\n";
+        out << "    default: goto " << emitter.label(function.entry) << ";\n    }\n";
     } else {
-        out << "    goto " << label(function.entry) << ";\n";
+        out << "    goto " << emitter.label(function.entry) << ";\n";
     }
     if (emitter.divide_faults) {
         out << "resume_fault:\n    switch (" << (function.relocatable ? "cpu.eip - code_base" : "cpu.eip") << ") {\n";
         for (const auto& [address, instruction] : function.instructions)
-            out << "    case " << constant(address) << ": goto " << label(address) << ";\n";
+            out << "    case " << constant(function.offset(address)) << ": goto " << emitter.label(address) << ";\n";
         out << "    default: xbox_native::invoke_native(cpu,memory,cpu.eip); return;\n    }\n";
     }
     out << emitter.body.str();

@@ -148,6 +148,8 @@ if(XBOX_GENERATED_SOURCE)
         ${generated_shards} src/xbox/cpu.cpp src/xbox/floating.cpp ${floating_helpers})
     target_compile_features(xbox-recompiled PRIVATE cxx_std_23)
     target_include_directories(xbox-recompiled PUBLIC src "${XBOX_GENERATED_SOURCE}")
+    target_precompile_headers(xbox-recompiled PRIVATE
+        "$<$<COMPILE_LANGUAGE:CXX>:${CMAKE_CURRENT_SOURCE_DIR}/src/xbox/compiled_ram.h>")
     if(NOT WIN32)
         # clang-cl compiles without type-based alias analysis; keep that behavior.
         target_compile_options(xbox-recompiled PRIVATE "$<$<COMPILE_LANGUAGE:CXX>:-fno-strict-aliasing>")

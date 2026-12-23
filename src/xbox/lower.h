@@ -47,6 +47,10 @@ struct Function {
     bool platform_binding{};
     std::vector<std::uint32_t> platform_alternates;
     bool relocatable{};
+
+    // Disc routines can occur at different offsets in different modules.
+    // All guest PCs in their generated code are relative to the entry EIP.
+    std::uint32_t offset(std::uint32_t pc) const { return relocatable ? pc - entry : pc; }
 };
 
 struct LoweringIssue {
@@ -73,7 +77,7 @@ struct LoweredFunction {
     bool floating{};
 };
 
-LoweredFunction lower(const Function& function);
+LoweredFunction lower(const Function& function, const std::map<std::uint32_t, std::string>& module_symbols = {});
 std::string lower_float_block(const Function&, std::uint32_t header, std::uint32_t* fallthrough = nullptr);
 
 } // namespace xbox_native
