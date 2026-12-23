@@ -10,13 +10,13 @@
 
 An unofficial native version of the original Xbox game for Windows x64 and Linux x86-64 (including the Steam Deck), built around accurate gameplay, original presentation, and enhancements. This fan project is independent of THQ and Warner Bros. You must provide your own Xbox game disc image. Original game files are not distributed here.
 
-**[Download 0.6.0 for Windows or Linux](https://github.com/timftw21/scoobymm-recompilation/releases/tag/v0.6.0)** · [Installation instructions](#getting-started) · [Updating and backing up saves](#saves-and-updates)
+**[Download 1.0.0 for Windows or Linux](https://github.com/timftw21/scoobymm-recompilation/releases/tag/v1.0.0)** · [Installation instructions](#getting-started) · [Updating and backing up saves](#saves-and-updates)
 
-The game is still in development. Later episodes have had limited testing. Linux testing has used software Vulkan rendering so far. Steam Deck and other physical GPUs still need testing on Linux. macOS is a planned target.
+Playtests have reached Episode 2. Later episodes and minigames have had limited testing. Linux testing has used software Vulkan rendering so far. Testing on Steam Deck and physical Linux GPUs is still pending. macOS is a planned target.
 
 ## AI disclosure
 
-AI coding assistants, including Anthropic Claude, have assisted with development and research. Changes are checked using native diagnostics, scripted gameplay, and rendering comparisons. Those checks establish specific results, rather than complete game compatibility.
+AI coding assistants, including Anthropic Claude, have assisted with development and research. We check changes with native diagnostics, scripted gameplay, and rendering comparisons. These checks cover specific scenes and features.
 
 ## Screenshots
 
@@ -28,19 +28,20 @@ AI coding assistants, including Anthropic Claude, have assisted with development
 
 ## Current status
 
-### Changes in 0.6.0
+### Changes in 1.0.0
 
-- The first blue ghost encounter averaged **302.9 FPS**, up from 209.4 FPS, on a Ryzen 5 5600X and GeForce RTX 5060 Ti. The two Windows runs used 1× resolution, 16:9 widescreen and VSync off. Each displayed frame had one game update. [See the timing results and test settings](knowledge/player-timing-and-rendering.md#first-blue-ghost-performance-14-december-2026).
-- Fixed audio loops at buffer boundaries and a controller issue that could toggle settings twice when pressing **Back** and **Start** together.
-- Improved how setup, disc import and settings saves handle existing files. The game now reports incomplete captures and displays errors when graphics settings fail to apply.
-- Updated the Linux renderer to DXVK Native 3.2.1.
-- The build now verifies the destinations of the remaining 314 indirect calls and jumps. All 7,111 functions in the supported Xbox executable pass [strict generation](knowledge/indirect-transfers-2026-12-14.md).
+- **16:10 support.** Choose **Recomp Options → Display → Aspect Ratio** and move one step right from 16:9. New Steam Deck installations use 16:10 automatically. Updates keep your current setting.
+- **High refresh rates.** Pickups now spin at the same speed at 30 and 120 Hz. Camera movement, ghost hovering, meters, puzzles and vehicles also have timing fixes. See the [measurements and remaining limits](knowledge/source-correctness-audit-2026-12-23.md#checks).
+- **Saves and startup.** The game retries failed saves and warns you if it cannot write them. An interrupted Windows session or installation no longer leaves an empty lock file that blocks the next start.
+- **Audio and graphics.** The mixer uses the Xbox's original volume headroom to reduce clipping. The game can start without an audio device. Widescreen distortion effects now sample the correct part of the picture, and windows can exceed 4,096 pixels on either axis.
+- **Faster builds.** The generator verifies 7,348 executable functions and shares identical routines across 1,223 disc modules. A Windows Release rebuild took 8 minutes 12 seconds, down from about 36 minutes, using three workers on a Ryzen 5 5600X with warm audio and shader caches.
 
 Changes in earlier releases are in the [release notes](https://github.com/timftw21/scoobymm-recompilation/releases).
 
 ### Known issues
 
 - The Windows installer is unsigned. SmartScreen or antivirus software may display a warning. The release includes a SHA-256 checksum for each download.
+- Some ghost movements still depend on the frame rate. If an encounter behaves unexpectedly, try **30 Hz** in **Recomp Options → Display**.
 - Some frames during the first ghost encounter still take longer than the 360 FPS target of 2.78 ms. Later episodes, minigames and all three language modes need more testing.
 
 ### What works
@@ -68,7 +69,7 @@ Changes in earlier releases are in the [release notes](https://github.com/timftw
 
 You need a Direct3D 11-capable graphics card and an XISO image of the **Xbox release of Scooby-Doo! Mystery Mayhem (USA, Europe) (En,Fr,De)**. A full raw-disc dump must first be converted to XISO, for example with extract-xiso. The executable is checked against [the supported-target registry](knowledge/supported_target.json).
 
-**[Download the 0.6.0 Windows installer](https://github.com/timftw21/scoobymm-recompilation/releases/download/v0.6.0/scoobymm-0.6.0-windows-x64-setup.exe)** · [Release notes and SHA-256 checksum](https://github.com/timftw21/scoobymm-recompilation/releases/tag/v0.6.0)
+**[Download the 1.0.0 Windows installer](https://github.com/timftw21/scoobymm-recompilation/releases/download/v1.0.0/scoobymm-1.0.0-windows-x64-setup.exe)** · [Release notes and SHA-256 checksum](https://github.com/timftw21/scoobymm-recompilation/releases/tag/v1.0.0)
 
 1. Run the installer and select your Xbox XISO image.
 2. Choose an installation folder. You can keep a copy of the image with the game and create a desktop shortcut.
@@ -79,12 +80,12 @@ The installer supplies the compiled game and runtime libraries. It checks your i
 
 ### Linux x86-64 and Steam Deck
 
-**[Download the 0.6.0 Linux AppImage](https://github.com/timftw21/scoobymm-recompilation/releases/download/v0.6.0/scoobymm-0.6.0-linux-x86_64.AppImage)** · [Release notes and SHA-256 checksum](https://github.com/timftw21/scoobymm-recompilation/releases/tag/v0.6.0)
+**[Download the 1.0.0 Linux AppImage](https://github.com/timftw21/scoobymm-recompilation/releases/download/v1.0.0/scoobymm-1.0.0-linux-x86_64.AppImage)** · [Release notes and SHA-256 checksum](https://github.com/timftw21/scoobymm-recompilation/releases/tag/v1.0.0)
 
 The AppImage runs the game natively on DXVK Native over Vulkan; Wine and Proton are not used. You need a Vulkan driver (Mesa RADV or ANV, or NVIDIA), glibc 2.38 or newer, OpenSSL 3, and an X11 or Wayland session, which SteamOS 3.6 and later provide. SDL3 and DXVK Native are inside the AppImage. The game needs an XISO image of the same supported release as on Windows.
 
-1. Make the AppImage executable: `chmod +x scoobymm-0.6.0-linux-x86_64.AppImage`.
-2. Import your disc once: `./scoobymm-0.6.0-linux-x86_64.AppImage --import-disc /path/to/disc.xiso`. This checks the image against [the supported-target registry](knowledge/supported_target.json), extracts the verified `default.xbe` into the data folder and records both in `settings.cfg`. Add `--copy-disc` to keep a copy of the image (about 3.6 GB) in the data folder, so the original can move. Instead of importing, you can put the `.iso` or `.xiso` file in the `local` folder of the data folder: the next start imports it.
+1. Make the AppImage executable: `chmod +x scoobymm-1.0.0-linux-x86_64.AppImage`.
+2. Import your disc once: `./scoobymm-1.0.0-linux-x86_64.AppImage --import-disc /path/to/disc.xiso`. This checks the image against [the supported-target registry](knowledge/supported_target.json), extracts the verified `default.xbe` into the data folder and records both in `settings.cfg`. Add `--copy-disc` to keep a copy of the image (about 3.6 GB) in the data folder, so the original can move. Instead of importing, you can put the `.iso` or `.xiso` file in the `local` folder of the data folder: the next start imports it.
 3. Start the AppImage.
 
 The data folder is `${XDG_DATA_HOME:-$HOME/.local/share}/scoobymm-recompilation`, or the folder `SCOOBYMM_DATA_DIR` names. It holds `settings.cfg`, saves, `storage.key`, `hud-cache`, logs, captures and the `local` folder with the game files. **Back it up, including `storage.key`.** The AppImage itself is never written to.
@@ -105,14 +106,14 @@ With those files in place, run from a Visual Studio x64 Developer PowerShell in 
 
 ```powershell
 cmake -S . -B build/native-recompiler -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_C_COMPILER=clang-cl -DCMAKE_CXX_COMPILER=clang-cl
-cmake --build build/native-recompiler --target native-recompiler
+cmake --build build/native-recompiler --target native-recompiler --parallel 3
 .\build\native-recompiler\native-recompiler.exe xbe data\local\default.xbe data\local\analysis build\generated --disc 'C:\Games\Scooby-Doo! Mystery Mayhem.xiso.iso'
 cmake -S . -B build/xbe-release -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_C_COMPILER=clang-cl -DCMAKE_CXX_COMPILER=clang-cl -DCMAKE_RC_COMPILER=llvm-rc -DXBOX_GENERATED_SOURCE=build/generated
-cmake --build build/xbe-release --target scoobymm
+cmake --build build/xbe-release --target scoobymm --parallel 3
 .\Play.cmd
 ```
 
-Replace the example disc path with your own and use a fresh output directory. Strict generation verifies the executable, its indirect calls and jumps, and the disc modules. Check `batch.json` for `complete`, `per_site_targets_verified` and `disc_modules_verified`. An unresolved transfer produces a report with the instruction address and bytes and returns exit code 3. Python is not required. In **Game Files**, select your disc image and `data/local/default.xbe`, validate the files, then choose **Play**. `tools\Package.ps1` builds the Windows installer from `build/xbe-release`.
+Replace the example disc path with your own. When updating an existing build, rerun the `xbe` step in a fresh output directory and point `XBOX_GENERATED_SOURCE` at it to pick up the new generator. Strict generation verifies the executable, its indirect calls and jumps, and the disc modules. Check `batch.json` for `complete`, `per_site_targets_verified` and `disc_modules_verified`. An unresolved transfer produces a report with the instruction address and bytes and returns exit code 3. Python is not required. In **Game Files**, select your disc image and `data/local/default.xbe`, validate the files, then choose **Play**. `tools\Package.ps1` builds the Windows installer from `build/xbe-release`.
 
 ### Building on Linux x86-64
 
@@ -123,7 +124,7 @@ bash Build.sh --disc 'DISC.xiso.iso'
 bash tools/Package.sh --skip-build
 ```
 
-`Build.sh` runs the same strict verification as the Windows build and builds `build/linux/scoobymm`. It regenerates the native code when the generator, executable, maps or disc change. Use `--local DIR` to select another folder with `default.xbe` and `analysis/`. `SCOOBYMM_BUILD_WORKERS` (1 to 3) and `SCOOBYMM_BUILD_DIRECTORY` override the worker count and build folder. `tools/Package.sh` writes `build/release/scoobymm-0.6.0-linux-x86_64.AppImage` and its `.sha256` file. By default it runs `Build.sh` first and passes along `--local` and `--disc`. It also needs `mksquashfs` with zstd (squashfs-tools), binutils, and `curl`, which fetches the pinned AppImage runtime and checks its SHA-256. The unstripped `scoobymm` stays in the build folder for debugging. `tools/Benchmark.sh` is the Linux counterpart of `tools\Benchmark.ps1`.
+`Build.sh` runs the same strict verification as the Windows build and builds `build/linux/scoobymm`. It regenerates the native code when the generator, executable, maps or disc change. Use `--local DIR` to select another folder with `default.xbe` and `analysis/`. `SCOOBYMM_BUILD_WORKERS` (1 to 3) and `SCOOBYMM_BUILD_DIRECTORY` override the worker count and build folder. `tools/Package.sh` writes `build/release/scoobymm-1.0.0-linux-x86_64.AppImage` and its `.sha256` file. By default it runs `Build.sh` first and passes along `--local` and `--disc`. It also needs `mksquashfs` with zstd (squashfs-tools), binutils, and `curl`, which fetches the pinned AppImage runtime and checks its SHA-256. The unstripped `scoobymm` stays in the build folder for debugging. `tools/Benchmark.sh` is the Linux counterpart of `tools\Benchmark.ps1`.
 
 ## Game settings
 
@@ -142,7 +143,7 @@ Press **Esc**, the controller **Guide** button, or **Back** and **Start** togeth
 
 Use **Restore defaults** to reset everything except the game files. During play, **Restart game** starts the game again from its opening and **Exit game** closes it; both ask first, because progress since your last save is lost.
 
-Higher refresh limits draw and update the game more often. The game's clock follows real time, so gameplay speed stays the same.
+Higher refresh limits draw and update the game more often. The game clock follows real time. The original 30 Hz setting gives the closest match for effects that still depend on the update rate.
 
 ## Controls
 
