@@ -145,7 +145,7 @@ The Windows player now runs the control program from the verified XBE and the de
 
 The independent Xbox IMA implementation also accounts for 64 output frames per block and channel-dependent block sizes. [vgmstream Xbox IMA decoder](https://github.com/vgmstream/vgmstream/blob/master/src/coding/ima_decoder.c)
 
-The earlier local probe in `build/adpcm-crash-probe.cpp` overwrote four bytes of a dialogue packet with the reported header and checked that playback continued. That exercised the decoder's recovery behavior. It bypassed the title code that chose which bytes to submit.
+The earlier local probe in `build/correctness-audit/adpcm-crash-probe.cpp` overwrote four bytes of a dialogue packet with the reported header and checked that playback continued. That exercised the decoder's recovery behavior. It bypassed the title code that chose which bytes to submit.
 
 ### Where the handoff goes wrong
 
@@ -229,13 +229,13 @@ The first command after the disc lookup runs the permanent `check-dialogue` diag
 
 ```powershell
 $iso = (Get-ChildItem 'Scooby-Doo! Mystery Mayhem' -Filter '*.xiso.iso').FullName
-& .\build\xbe-compiled\native-recompiler.exe check-dialogue .\data\local\default.xbe $iso
+& .\build\xbe-release\native-recompiler.exe check-dialogue .\data\local\default.xbe $iso
 & .\build\correctness-audit\replay.exe .\data\local\default.xbe $iso
 & .\build\correctness-audit\services.exe .\data\local\default.xbe
 & .\build\correctness-audit\texture.exe
 & .\build\correctness-audit\cubemap.exe
 & .\build\correctness-audit\packet-split.exe
-& .\build\xbe-compiled\native-recompiler.exe boot .\data\local\default.xbe 1000 0x11C5C --disc $iso --frame .\build\correctness-audit\nonexistent-frame.png
+& .\build\xbe-release\native-recompiler.exe boot .\data\local\default.xbe 1000 0x11C5C --disc $iso --frame .\build\correctness-audit\nonexistent-frame.png
 ```
 
 Historical local evidence used here is in `build/logs/playtest-17952901592725850.json` and `build/captures/verify-20261121-125541-545/performance/performance.json`. The texture probe used software D3D11 and private access to select the texture for drawing. The file probe used isolated in-memory storage. Neither probe establishes how frequently the corresponding error occurs during ordinary gameplay.

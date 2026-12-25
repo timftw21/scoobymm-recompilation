@@ -35,7 +35,7 @@ The Windows scene checks used the same 1× render scale, widescreen window, 360 
 
 The rebuilt native diagnostic reached `0x000115D0` at 16,623 checkpoints in English, French and German. Its dialogue check processed `SCO506EN.XB` with one and two available packet slots. Both schedules consumed 22,284 bytes in 20 packets and completed at audio frame 43,120 at 48 kHz.
 
-The native probe and scene outputs are in the local build directory. The strict and development `batch.json` files had identical SHA-256 hashes. [Native checks](../build/repair-audit-20261129/probe.log) · [Installer check](../build/repair-audit-20261129/setup.log) · [Scene measurements](../build/repair-audit-20261129/scenes.log) · [Generation report](../build/generated-audit-repaired/batch.json)
+The native probe and scene outputs are in the local build directory. The strict and development `batch.json` files had identical SHA-256 hashes. [Native checks](../build/repair-audit-20261129/probe.log) · [Installer check](../build/repair-audit-20261129/setup.log) · [Scene measurements](../build/repair-audit-20261129/scenes.log) · [Generation report](../build/generated-compact/batch.json)
 
 ## Findings
 
