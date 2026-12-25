@@ -33,7 +33,7 @@ done
     { echo 'Invalid render option.' >&2; exit 2; }
 [[ -n $game ]] || game="${SCOOBYMM_BUILD_DIRECTORY:-$root/build/linux}/scoobymm"
 [[ -x $game ]] || { echo "Build the game first (bash Build.sh): $game is missing." >&2; exit 1; }
-[[ -n $output ]] || output="$root/build/bench-$scene-$(date +%Y%m%d-%H%M%S-%N | cut -c1-21)"
+[[ -n $output ]] || output="$root/build/benchmarks/$(date +%F)/bench-$scene-$(date +%Y%m%d-%H%M%S-%N | cut -c1-21)"
 mkdir -p -- "$output/profile"
 printf 'render_scale=%s\nmsaa=%s\nfxaa=%s\nanisotropy=%s\nupscaled_hud=%s\n' "$scale" "$msaa" "$fxaa" "$anisotropy" "$hud" \
     > "$output/profile/settings.cfg"

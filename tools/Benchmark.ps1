@@ -19,7 +19,7 @@ if (!$Game) {
     $Game = Join-Path $root 'build/xbe-release/scoobymm.exe'
     if (!(Test-Path -LiteralPath $Game)) { $Game = Join-Path $root 'build/xbe-compiled/scoobymm.exe' }
 }
-if (!$Output) { $Output = Join-Path $root ("build/bench-{0}-{1:yyyyMMdd-HHmmss-fff}" -f $Scene,(Get-Date)) }
+if (!$Output) { $Output = Join-Path $root ("build/benchmarks/{1:yyyy-MM-dd}/bench-{0}-{1:yyyyMMdd-HHmmss-fff}" -f $Scene,(Get-Date)) }
 $run = (New-Item -ItemType Directory -Path $Output).FullName
 New-Item -ItemType Directory -Path "$run/profile" | Out-Null
 Set-Content -LiteralPath "$run/profile/settings.cfg" -Encoding ascii -Value @(
